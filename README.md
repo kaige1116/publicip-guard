@@ -164,6 +164,8 @@ POST /?_type=loginData&_tag=login_entry
 
 账号一栏虽然网页上只有一个密码框，但接口层 `Username` 不能为空（空串判 `e_csrf_check_fail`），适配器在为空时自动补 `admin`。
 
+登录遇到固件不能解释的错误码（如 `e_exception`）时会自动换新令牌重试一次，仍失败则把固件原始响应写进报错和容器日志，便于定位。
+
 失败时按服务端返回分四类：
 
 | 服务端返回 | 界面提示 | 含义 |
@@ -199,6 +201,10 @@ ubus list | grep network.interface
 
 触发条件默认是 `cgnat` + `multi_nat`，`multi_nat` 建议去掉（重拨救不了它）。
 
+## 历史记录
+
+只保留最近 **5** 条（`history.json` 固定按 5 条滚动，旧配置里的 `retention` 不再生效），页面上一眼就能看完最近几次检测。
+
 ## 数据落在哪
 
 `./data` 目录下三个文件：
@@ -206,7 +212,7 @@ ubus list | grep network.interface
 | 文件 | 内容 |
 |---|---|
 | `config.json` | 全部配置，网页改的就是它，可以直接编辑后重启 |
-| `history.json` | 最近 500 条检测记录 |
+| `history.json` | 最近 5 条检测记录 |
 | `state.json` | 当日重拨计数、熔断状态、上次重拨时间 |
 
 删掉 `data` 目录等于恢复出厂设置。配置文件里存的是路由器管理密码明文，注意目录权限，别放到公网可读的位置。
