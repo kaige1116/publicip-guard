@@ -138,14 +138,52 @@ class UbusAdapter:
         }
 
     async def redial(self) -> None:
+        """重建 PPPoE 会话并盯到真的换到新会话为止（不重启设备）。
+
+        OpenWrt 侧没有「重新拨号」按钮，正规做法是把接口 down 再 up：
+        只重建 WAN 的 LCP 会话，LAN / Wi-Fi 完全不动，断网约 8~15 秒。
+        和中兴一样，发完请求不等于成功——运营商复用同一会话时会拿回同一个地址，
+        所以判据是「接口 uptime 回落 5 秒以上」或「IPv4 变了」。
+        """
         sid = await self._login()
         obj = f"network.interface.{self.iface}"
+        before = await self._call(sid, obj, "status") or {}
+        before_ip = pick_ipv4(before.get("ipv4-address"))
+        before_up = before.get("uptime")
+
         try:
             await self._call(sid, obj, "down")
         except AdapterError:
             pass  # 已经是 down 状态时可能报错，忽略
-        await asyncio.sleep(5)
+        await asyncio.sleep(3)
         await self._call(sid, obj, "up")
+
+        deadline = time.monotonic() + 120
+        relogin = 0
+        while time.monotonic() < deadline:
+            await asyncio.sleep(3)
+            try:
+                st = await self._call(sid, obj, "status") or {}
+            except AdapterError:
+                # 会话过期（rpcd 超时）或接口重建中间态，换一次会话再等
+                if relogin < 1:
+                    relogin += 1
+                    try:
+                        sid = await self._login()
+                    except AdapterError:
+                        pass
+                continue
+            ip = pick_ipv4(st.get("ipv4-address"))
+            up = st.get("uptime")
+            if isinstance(before_up, int) and isinstance(up, int) and up < before_up - 5:
+                return
+            if ip and before_ip and ip != before_ip:
+                return
+        raise AdapterError(
+            f"接口 {self.iface} 已执行 down/up，但 120 秒内没有重建会话"
+            f"（IPv4 仍为 {before_ip or '空'}）：确认 iface 填的是真正拨号的口"
+            "（旁路由环境常是 wwan 而不是 wan）"
+        )
 
 
 def _zte_block(text: str, tag: str) -> str | None:
@@ -246,10 +284,15 @@ class ZteAdapter:
         self.c = cfg
         # 登录响应里的 sess_token（失败时也会非空，不能拿来判成功）
         self._sess = ""
-        # 令牌接口返回的 _sessionToken，也就是前端拦截器里的 g_sessionTmpToken。
-        # 重拨等 POST 必须用这一颗：实测用 sess_token 会被固件忽略，
-        # 固件仍回 IF_ERRORSTR=SUCC（那是页面自带字段），但 PPPoE 完全没断。
+        # 令牌接口返回的 _sessionToken，只够登录那一步用
         self._tmp = ""
+        # 写操作（重拨 / 抢占 / 登出）真正的令牌：vue_userif_data 回包里的
+        # <LUA_SESSION_TOKEN><ParaName>sessionTmpToken</ParaName>。
+        # 2026-12-12 真机定论：登录回包的 sess_token 和它是两颗不同的值，
+        # 拿 sess_token 去写，固件回 IF_ERRORID=-1452「页面过期，请刷新后重试。」
+        # 换 sessionTmpToken 后同一条重拨请求回 IF_ERRORSTR=SUCC，5 秒内 PPPoE 真断链、
+        # UpTime 归零、IP 由 171.37.0.121 变成 171.36.228.154。
+        self._wtok = ""
 
     @property
     def base(self) -> str:
@@ -388,11 +431,34 @@ class ZteAdapter:
         return ""
 
     async def _userif(self, cli: httpx.AsyncClient) -> str:
-        """读会话体检接口（就是登录后前台立刻拉的那支）。"""
+        """读会话体检接口（就是登录后前台立刻拉的那支），顺手换掉写操作用令牌。"""
         r = await self._get(cli, self.USERIF_PATH)
         if not self._looks_like_xml(r.text):
             raise AdapterError("读取会话状态被跳回登录页，登录没有真正生效")
+        tok = self._parse_write_token(r.text)
+        if tok:
+            self._wtok = tok
         return r.text
+
+    @staticmethod
+    def _parse_write_token(text: str) -> str:
+        """从 vue_userif_data 里抠写操作用令牌 sessionTmpToken。
+
+        真机回包：
+            <LUA_SESSION_TOKEN><Instance><ParaName>sessionTmpToken</ParaName>
+            <ParaValue>842588959346199995512332</ParaValue></Instance></LUA_SESSION_TOKEN>
+        """
+        m = re.search(
+            r"<LUA_SESSION_TOKEN>\s*<Instance>\s*<ParaName>\s*sessionTmpToken\s*</ParaName>\s*"
+            r"<ParaValue>\s*([^<\s]+)\s*</ParaValue>",
+            text or "",
+        )
+        return m.group(1) if m else ""
+
+    @property
+    def _write_token(self) -> str:
+        """写请求用哪颗令牌：优先 userif 里的 sessionTmpToken，退化为登录令牌。"""
+        return self._wtok or self._tmp
 
     async def _preempt(self, cli: httpx.AsyncClient, sessid: str) -> bool:
         """抢占指定会话。成功返回 True。
@@ -406,8 +472,8 @@ class ZteAdapter:
                 data={
                     "preempt_sessid": sessid,
                     "action": "preempt",
-                    # 拦截器给所有 POST 追加的令牌
-                    "_sessionTOKEN": self._tmp,
+                    # 拦截器给所有 POST 追加的令牌（写操作要用 userif 里的那颗）
+                    "_sessionTOKEN": self._write_token,
                 },
             )
         except httpx.HTTPError:
@@ -456,7 +522,7 @@ class ZteAdapter:
         try:
             await cli.post(
                 self.base + self.LOGOUT_PATH,
-                data={"IF_LogOff": "1", "_sessionTOKEN": self._tmp},
+                data={"IF_LogOff": "1", "_sessionTOKEN": self._write_token},
             )
         except Exception:  # noqa: BLE001 登出失败不应该影响主流程
             pass
@@ -525,7 +591,7 @@ class ZteAdapter:
 
             if self._login_ok(data):
                 self._sess = sess or tmp
-                # POST 类请求（重拨、抢占）用这颗令牌，实测只有它能触发真实动作
+                # 登录那一步用的令牌，仅作为写令牌的退化兜底
                 self._tmp = tmp
                 # 会话数满时会话是「待抢占」状态，这里顺手抢掉，否则后面读 WAN 会被拒
                 await self._ensure_session(cli)
@@ -593,6 +659,18 @@ class ZteAdapter:
                     "wan6": None,
                     "raw": {"instance": "fallback", "conn_status": "", "ip": fallback_ip},
                 }
+            if "ConnStatus" in text:
+                # 拨号正在重连：PPPoE 块还没建起来，界面显示「正在重连」比报错更准确
+                return {
+                    "up": False,
+                    "wan4": None,
+                    "wan6": None,
+                    "raw": {
+                        "instance": "none",
+                        "conn_status": "Reconnecting",
+                        "note": "拨号正在重连",
+                    },
+                }
             raise AdapterError(
                 "路由器没有返回 WAN 接口信息：可能工作在桥接模式（此时拨号在光猫上）、"
                 "上网方式未配置，或固件改版换了标签名"
@@ -627,31 +705,87 @@ class ZteAdapter:
         }
 
     async def redial(self) -> None:
+        """触发 PPPoE 重拨，并盯到真正断链重连为止。
+
+        2026-12-12 真机实测序列（这台巡天 E2631 / V1.0.0.8B8.8000）：
+            第 5s   ip=0.0.0.0    uptime=0        <- PPPoE 已断
+            第 12s  ip=171.36.228.154  uptime=3
+        所以判据是「UpTime 回落 5 秒以上」或「IP 变了」，不能只看 IF_ERRORSTR。
+        """
         inst = self.c.get("iface") or "wan1"
         async with self._client() as cli:
             await self._login(cli)
             try:
-                r = await cli.post(
-                    self.base + self.WAN_PATH,
-                    data={
-                        "IF_ACTION": "PPPONRECONNECT",
-                        "WAN_INST": inst,
-                        # 必须是 _sessionToken（g_sessionTmpToken），不是 sess_token
-                        "_sessionTOKEN": self._tmp,
-                    },
+                before_ip, before_up = await self._wan_probe(cli)
+                try:
+                    r = await cli.post(
+                        self.base + self.WAN_PATH,
+                        data={
+                            "IF_ACTION": "PPPONRECONNECT",
+                            "WAN_INST": inst,
+                            # 必须是 userif 里的 sessionTmpToken，用 sess_token 会被判「页面过期」
+                            "_sessionTOKEN": self._write_token,
+                        },
+                    )
+                except httpx.HTTPError as exc:
+                    raise AdapterError(f"重拨请求发送失败：{exc}") from exc
+                text = r.text.lstrip()
+                if not self._looks_like_xml(text):
+                    raise AdapterError("重拨被拒绝：会话失效或 WAN_INST 不对（一般填 wan1）")
+                err = _zte_val(text, "IF_ERRORID")
+                if "IF_ERRORSTR" in text and "SUCC" not in text.upper():
+                    msg = _zte_val(text, "IF_ERRORSTR") or "未知错误"
+                    if err == "-1452" or "页面过期" in msg:
+                        raise AdapterError(
+                            "重拨被固件判「页面过期」(-1452)：写操作令牌不对，"
+                            "请确认 vue_userif_data 能正常返回 sessionTmpToken"
+                        )
+                    raise AdapterError(f"路由器返回重拨失败：{msg}")
+
+                deadline = time.monotonic() + 120
+                relogin = 0
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(3)
+                    try:
+                        probe = await self._wan_probe(cli)
+                    except AdapterError:
+                        probe = None
+                    if probe is None:
+                        # 无 PPP 块或被跳回登录页：重连中，或会话掉了
+                        if relogin < 3:
+                            relogin += 1
+                            try:
+                                await self._login(cli)
+                            except AdapterError:
+                                pass
+                        continue
+                    ip, up = probe
+                    if up >= 0 and before_up >= 0 and up < before_up - 5:
+                        return
+                    if ip and before_ip and ip != before_ip:
+                        return
+                raise AdapterError(
+                    f"重拨请求已发出，但 120 秒内 PPPoE 没有断开重连"
+                    f"（IP 仍为 {before_ip or '空'}，UpTime 仍为 {before_up or 0}s）："
+                    "可能是固件忽略了这次动作，或 WAN_INST 不是 " + inst
                 )
-            except httpx.HTTPError as exc:
-                raise AdapterError(f"重拨请求发送失败：{exc}") from exc
             finally:
                 await self._logout(cli)
-        text = r.text.lstrip()
-        if text.startswith("<!") or text[:15].lower().startswith("<html"):
-            raise AdapterError("重拨被拒绝：会话失效或 WAN_INST 不对（一般填 wan1）")
-        # 重要：固件对有效和无效的重拨请求都可能回 IF_ERRORSTR=SUCC（页面自带字段），
-        # 所以这里不能据此判断成功，真正的判据是重拨之后再读一次 WAN IP 有没有变。
-        if "IF_ERRORSTR" in text and "SUCC" not in text.upper():
-            err = _zte_val(text, "IF_ERRORSTR") or "未知错误"
-            raise AdapterError(f"路由器返回重拨失败：{err}")
+
+    async def _wan_probe(self, cli: httpx.AsyncClient) -> tuple[str, int] | None:
+        """轻量读一次 WAN，返回 (ip, uptime秒)；读不到（重连中/登录页）返回 None。"""
+        r = await self._get(cli, self.WAN_PATH)
+        text = r.text
+        if not self._looks_like_xml(text):
+            return None
+        ip = _zte_any_ipv4(text) or ""
+        m = re.search(
+            r"<ParaName>\s*UpTime\s*</ParaName>\s*<ParaValue>\s*(\d+)\s*</ParaValue>", text
+        )
+        up = int(m.group(1)) if m else -1
+        if not ip and up < 0:
+            return None
+        return ip, up
 
 
 # ----------------------------------------------------------------------------
