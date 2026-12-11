@@ -95,6 +95,31 @@ curl -s "http://192.168.5.1/?_type=loginsceneData&_tag=login_token_json&_=$(date
 
 联通这边要注意的是：广西联通多数片区默认给真公网 IPv4，如果程序一直判成 `cgnat` 且拿到了 `100.64.x.x`，那不是重拨能解决的，属于账号被纳入了 CGNAT 池，打 10010 要求开通公网 IP 才是正路。
 
+## 自动识别固件类型
+
+填好「路由器地址」之后页面会自动探一次（停止输入 `800ms` 触发），也可以点地址右边的「识别」按钮手动触发。背后是四条并行的短探测，每条 4 秒超时：
+
+| 线索 | 怎么探 | 命中结论 |
+| --- | --- | --- |
+| 中兴令牌接口 | `GET /?_type=loginsceneData&_tag=login_token_json` 是否返回带 `logintoken` 的 JSON | `zte`（置信度 95） |
+| ubus | `POST /ubus` 发不带凭据的 `session.access`，能否拿到 JSON-RPC 结果 | `ubus`（90） |
+| 首页标题 | `<title>` 里是否含 中兴 / 天翼 / LuCI / OpenWrt 等词 | `zte` 80、`ssh` 70 |
+| SSH banner | 连 SSH 端口读首行，`SSH-2.0-dropbear` 即 OpenWrt 系 | `ssh` 70 |
+
+四条都不中、只有网页打得开 → 兜底到 `http`（置信度 40），需要自己填状态接口和重拨接口。判定优先级就是上表顺序，先命中先用。
+
+识别只做两件事：切好「接入方式」下拉，以及在字段为空、或字段还停在另一类固件默认值时补 WAN 名（`wan1`/`wan`）和常用账号（`admin`/`root`）。**已输入的密码永远不会被覆盖**，识别完仍要点「保存配置」才生效。
+
+识别只证明"这台是不是这种固件"，不验证账号密码对不对 —— 登录验证仍然要点「测试连接」。命令行里等价于：
+
+```bash
+curl -s -u admin:你的网页密码 -X POST http://<守卫地址>:8080/api/probe \
+  -H 'Content-Type: application/json' \
+  -d '{"host":"192.168.5.1","http_port":80,"ssh_port":22}'
+```
+
+返回里 `type` 是推荐适配器，`confidence` 是置信度，`evidence` 是人话解释，`detail` 是四条原始探测结果（排错时看这个）。
+
 ## 四种接入方式怎么选
 
 ### 中兴原厂固件（巡天 / 天翼网关）
