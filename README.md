@@ -132,7 +132,7 @@ curl -s -u admin:你的网页密码 -X POST http://<守卫地址>:8080/api/probe
 | 取令牌 | `GET /?_type=loginsceneData&_tag=login_token_json` | 返回 `logintoken` |
 | 登录 | `POST /?_type=loginData&_tag=login_entry` | `Username` / `Password`=`sha256(明文密码+logintoken)` / `action=login` / `_sessionTOKEN`=上一步的 `_sessionToken` |
 | 读状态 | `GET /?_type=vueData&_tag=home_internetreg_lua` | 返回 XML，取 `OBJ_ETHWANCPPP_ID` 里的 `IPAddress`、`ConnStatus` |
-| 重拨 | `POST /?_type=vueData&_tag=home_internetreg_lua` | `IF_ACTION=PPPONRECONNECT` / `WAN_INST=wan1` / `_sessionTOKEN` |
+| 重拨 | `POST /?_type=vueData&_tag=home_internetreg_lua` | `IF_ACTION=PPPONRECONNECT` / `WAN_INST=wan1` / `_sessionTOKEN`=**令牌接口的 `_sessionToken`** |
 
 配置填法：
 
@@ -154,9 +154,10 @@ POST /?_type=loginData&_tag=login_entry
      &Frm_Logintoken=&captchaCode=&_sessionTOKEN=<_sessionToken>
 ```
 
-四个实测过的坑，前两个是真正导致「明明密码对却登不上」的原因：
+五个实测过的坑，前两个是真正导致「明明密码对却登不上」的原因：
 
 - **请求体末尾必须带 `_sessionTOKEN`**。拦截器原文是 `t+="_sessionTOKEN="+g_sessionTmpToken`，对所有 POST 生效。缺了它固件直接判 `e_csrf_check_fail`（页面过期），跟密码对不对无关。
+- **重拨用的令牌是「令牌接口的 `_sessionToken`」，不是登录响应里的 `sess_token`**。这一点是真机实测出来的：拿 `sess_token` 调 `PPPONRECONNECT`，固件回 `IF_ERRORSTR=SUCC`（那是页面自带字段，看着像成功），但 PPPoE 完全没断——用 UPnP 的 `GetStatusInfo` 看 `Uptime` 一直在涨。换成 `_sessionToken` 后同一条请求立刻生效，`Uptime` 归零、IP 从 `171.37.6.24` 变成 `182.88.202.166`。所以**不能用 `IF_ERRORSTR` 判断重拨成功，要重读一次 WAN IP**。
 - **失败时 `sess_token` 也是非空的**。密码错时固件回的是 `{"lockingTime":-1,"sess_token":"8936...","loginErrMsg":"密码错误，请重新输入","loginErrType":"e_invalid_user_pwd"}`，所以「拿到 sess_token」不能当成功标志；只有既没有 `loginErrType`、也没有 `loginErrMsg` 才算登录成功。
 - **URL 里不能追加任何参数**。固件按 `_type` + `_tag` 严格路由，多带一个 `&_=1688888888888`（常见的防缓存写法）就直接回 **404**，自动识别会把中兴判成「不是中兴」，读 WAN 和重拨也会一起失败。实测：原样 URL 无论带不带请求头都返回 `{"_sessionToken":"...","logintoken":"..."}`，加了时间戳立刻 404。
 - **`Referer` / `Origin` 要带**（`Origin` 不能带 `:80` 端口）。固件对整串做比对，写成 `http://ip:80` 会被判「页面过期」。请求头不是必要条件，但带上更贴近浏览器，能避开部分固件版本的来源校验。
