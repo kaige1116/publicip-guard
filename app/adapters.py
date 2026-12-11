@@ -185,6 +185,29 @@ class UbusAdapter:
             "（旁路由环境常是 wwan 而不是 wan）"
         )
 
+    async def restart(self) -> str:
+        """重启 OpenWrt 设备（ubus 的 system.reboot，等价于页面上点“重启”）。"""
+        sid = await self._login()
+        try:
+            await self._call(sid, "system", "reboot")
+        except (AdapterError, httpx.HTTPError) as exc:
+            # 设备重启瞬间会把连接掐掉，请求拿不到完整回包属正常现象，
+            # 只有“连都没连上/登录不了”才由 _login 抛出来
+            log.info("system.reboot 下发后连接中断（设备大概率已在重启）：%s", exc)
+
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            await asyncio.sleep(2)
+            try:
+                async with httpx.AsyncClient(timeout=4) as cli:
+                    await cli.get(f"http://{self.c['host']}:{self.c.get('http_port') or 80}/")
+            except httpx.HTTPError:
+                return "重启指令已受理，设备正在重启，约 1~2 分钟后恢复"
+        raise AdapterError(
+            "重启指令发出后 30 秒内设备仍在响应：确认账号有 root 权限、"
+            "rpcd 的 system 服务可用（LuCI 上点“重启”能生效的话 ubus 这条路就不会失败）"
+        )
+
 
 def _zte_block(text: str, tag: str) -> str | None:
     """截出 <tag>...</tag> 的第一段内容。
@@ -279,6 +302,9 @@ class ZteAdapter:
     PREEMPT_PATH = "/?_type=loginData&_tag=login_preempt"
     # 主动登出，把会话名额还回去；不登出的话每次检测都占一个，几轮就满
     LOGOUT_PATH = "/?_type=vueData&_tag=vue_logout_data"
+    # 重启设备。接口名是从前端 app.js 的 getDeviceRestartLua() 里挖出来的，
+    # 注意别和 vue_dereset_data 搞混 —— 那是恢复出厂设置，IF_ACTION=Reset。
+    RESTART_PATH = "/?_type=vueData&_tag=vue_derestart_data"
 
     def __init__(self, cfg: dict):
         self.c = cfg
@@ -786,6 +812,58 @@ class ZteAdapter:
         if not ip and up < 0:
             return None
         return ip, up
+
+    async def _alive(self, cli: httpx.AsyncClient) -> bool:
+        """路由器还活着吗（能返回一份正常的接口 XML）。"""
+        try:
+            r = await self._get(cli, self.WAN_PATH)
+        except AdapterError:
+            return False
+        return self._looks_like_xml(r.text)
+
+    async def restart(self) -> str:
+        """重启路由器（不是重拨）。返回一句给人看的结果文案。
+
+        和重拨一样，POST 出去不等于生效：固件对写操作的校验只有一个——令牌。
+        2026-12-12 实测，用登录 sess_token 发重启会被回 -1452「页面过期」，
+        且会话不被踢、UpTime 继续涨，看起来像“没反应”；换成 vue_userif_data
+        下发的 sessionTmpToken 才会真的重启。
+
+        判据也只看一件事：设备在 30 秒内**停止响应**。
+        重启后 IP 可能变也可能不变（取决于地址池），所以不拿 IP 变化当判据。
+        """
+        async with self._client() as cli:
+            await self._login(cli)
+            try:
+                r = await cli.post(
+                    self.base + self.RESTART_PATH,
+                    data={"IF_ACTION": "Restart", "_sessionTOKEN": self._write_token},
+                )
+            except httpx.HTTPError as exc:
+                # 设备已经开始重启，连接被掐断也算成功路径
+                log.info("重启请求发出后连接中断（设备大概率已在重启）：%s", exc)
+            else:
+                text = r.text.lstrip()
+                if self._looks_like_xml(text) and "IF_ERRORSTR" in text:
+                    if "SUCC" not in text.upper():
+                        msg = _zte_val(text, "IF_ERRORSTR") or "未知错误"
+                        err = _zte_val(text, "IF_ERRORID")
+                        if err == "-1452" or "页面过期" in msg:
+                            raise AdapterError(
+                                "重启被固件判「页面过期」(-1452)：写操作令牌不对，"
+                                "请确认 vue_userif_data 能正常返回 sessionTmpToken"
+                            )
+                        raise AdapterError(f"路由器返回重启失败：{msg}")
+
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                await asyncio.sleep(2)
+                if not await self._alive(cli):
+                    return "重启指令已受理，设备正在重启，约 1~2 分钟后恢复"
+            raise AdapterError(
+                "重启指令发出后 30 秒内路由器仍在正常响应：固件忽略了这次动作"
+                "（或本机走的不是这台设备的直连，看不到它掉线的瞬间）"
+            )
 
 
 # ----------------------------------------------------------------------------
