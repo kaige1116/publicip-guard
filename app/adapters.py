@@ -183,6 +183,10 @@ class ZteAdapter:
     TOKEN_PATH = "/?_type=loginsceneData&_tag=login_token_json"
     LOGIN_PATH = "/?_type=loginData&_tag=login_entry"
     WAN_PATH = "/?_type=vueData&_tag=home_internetreg_lua"
+    # 会话数超上限时先抢占一个旧会话再登录（前端点「提交」走的就是这支）
+    PREEMPT_PATH = "/?_type=loginData&_tag=login_preempt"
+    # 主动登出，把会话名额还回去；不登出的话每次检测都占一个，几轮就满
+    LOGOUT_PATH = "/?_type=vueData&_tag=vue_logout_data"
 
     def __init__(self, cfg: dict):
         self.c = cfg
@@ -275,7 +279,75 @@ class ZteAdapter:
         return err, max(wait, 0), msg, str(data.get("sess_token") or "")
 
     # 固件能正常返回的登录错误码，其余一律视为固件异常
-    KNOWN_LOGIN_ERR = {"", "e_csrf_check_fail", "e_login_locked_tips", "e_invalid_user_pwd"}
+    KNOWN_LOGIN_ERR = {
+        "",
+        "e_csrf_check_fail",
+        "e_login_locked_tips",
+        "e_invalid_user_pwd",
+        "e_exceed_max_user_preempt",
+    }
+
+    @staticmethod
+    def _preempt_sessid(text: str, data: Any) -> str:
+        """从「会话已满」的回包里抠出要抢占的 preempt_sessid。
+
+        固件有两种回包形态：JSON 里带字段，或者整段 XML 的 <LOGIN_PREEMPT_ID> 块。
+        两种都试，取到就返回，取不到返回空串。
+        """
+        if isinstance(data, dict):
+            for key in ("preempt_sessid", "preemptSessid", "sessid", "sess_id"):
+                val = data.get(key)
+                if isinstance(val, (str, int)) and str(val):
+                    return str(val)
+            node = data.get("LOGIN_PREEMPT_ID") or data.get("login_preempt_id")
+            if isinstance(node, dict):
+                for key in ("preempt_sessid", "sessid"):
+                    if node.get(key):
+                        return str(node[key])
+            if isinstance(node, list):
+                for item in node:
+                    if isinstance(item, dict) and item.get("preempt_sessid"):
+                        return str(item["preempt_sessid"])
+        for pattern in (
+            r"<preempt_sessid>\s*([^<\s]+)\s*</preempt_sessid>",
+            r'name="preempt_sessid"\s+value="?([^"\s/>]+)',
+            r"<ParaName>preempt_sessid</ParaName>\s*<ParaValue>\s*([^<\s]+)\s*</ParaValue>",
+            r"preempt_sessid[\"'\s]*[:=]\s*[\"']?([0-9A-Za-z_\-]{6,})",
+        ):
+            m = re.search(pattern, text, re.I)
+            if m:
+                return m.group(1)
+        return ""
+
+    async def _preempt(self, cli: httpx.AsyncClient, sessid: str, tmp: str) -> bool:
+        """抢占指定会话。成功返回 True。"""
+        try:
+            r = await cli.post(
+                self.base + self.PREEMPT_PATH,
+                data={
+                    "preempt_sessid": sessid,
+                    "action": "preempt",
+                    # 拦截器给所有 POST 追加的令牌
+                    "_sessionTOKEN": tmp,
+                },
+            )
+        except httpx.HTTPError:
+            return False
+        text = r.text or ""
+        if "IF_ERRORSTR" in text and "SUCC" not in text.upper():
+            return False
+        # 抢占了别人的会话后，自己的登录态要重新建立，所以这里只看请求是否被受理
+        return not text.lstrip().lower().startswith("<html")
+
+    async def _logout(self, cli: httpx.AsyncClient) -> None:
+        """主动登出。失败无所谓，纯粹是为了不把会话名额占满。"""
+        try:
+            await cli.post(
+                self.base + self.LOGOUT_PATH,
+                data={"IF_LogOff": "1", "_sessionTOKEN": self._tmp},
+            )
+        except Exception:  # noqa: BLE001 登出失败不应该影响主流程
+            pass
 
     async def _login_once(self, cli: httpx.AsyncClient, user: str, raw_pwd: str):
         """取令牌 + 提交一次登录，返回 (错误码, 锁定秒数, 错误文案, sess_token, tmp, 响应)。"""
@@ -308,7 +380,11 @@ class ZteAdapter:
             },
         )
         err, wait, msg, sess = self._login_result(resp)
-        return err, wait, msg, sess, tmp, resp
+        try:
+            data = resp.json()
+        except ValueError:
+            data = None
+        return err, wait, msg, sess, tmp, resp, data
 
     async def _login(self, cli: httpx.AsyncClient) -> None:
         """登录。请求体末尾必须带 _sessionTOKEN，否则固件判「页面过期」。
@@ -328,18 +404,35 @@ class ZteAdapter:
         if not raw_pwd:
             raise AdapterError("还没填路由器管理密码（填管理后台的登录密码明文）")
 
-        # 固件偶尔会吐一个谁也没见过的 loginErrType（实测出现过以 e_exc 开头的），
-        # 那多半是它自己的 web 服务抽风而不是我们的参数错。这种情况换新令牌重试一次，
-        # 并把原始响应打进日志，省得只有一句「e_exc」没法查。
-        for attempt in (1, 2):
-            err, wait, msg, sess, tmp, resp = await self._login_once(cli, user, raw_pwd)
+        # 固件偶尔会吐一个谁也没见过的 loginErrType，那多半是它自己的 web 服务抽风
+        # 而不是我们的参数错。这种情况换新令牌重试，并把原始响应打进日志便于定位。
+        for attempt in (1, 2, 3):
+            err, wait, msg, sess, tmp, resp, data = await self._login_once(cli, user, raw_pwd)
+
+            # 会话数已满：先抢占一个旧会话，再重新登录（要放在「已知错误码」判断之前）
+            if err == "e_exceed_max_user_preempt" or "LOGIN_PREEMPT_ID" in (resp.text or ""):
+                sessid = self._preempt_sessid(resp.text or "", data)
+                if not sessid:
+                    raise AdapterError(
+                        "中兴路由器登录被拒：同时登录的会话数已达上限"
+                        "（固件回 e_exceed_max_user_preempt），且回包里没带可抢占的会话 ID。"
+                        "请先在浏览器里退出路由器后台，或等旧会话超时后再试"
+                    )
+                log.warning("巡天会话数已满，抢占会话 %s 后重试登录", sessid)
+                if await self._preempt(cli, sessid, tmp):
+                    continue
+                raise AdapterError(
+                    "中兴路由器登录被拒：会话数已达上限，抢占旧会话失败。"
+                    "请先在浏览器里退出路由器后台再试"
+                )
+
             if err in self.KNOWN_LOGIN_ERR:
                 break
             log.warning(
                 "巡天登录返回未预期结果（第 %s 次）：loginErrType=%s loginErrMsg=%s 原始响应=%s",
                 attempt, err, msg, resp.text[:400],
             )
-            if attempt == 1:
+            if attempt < 3:
                 await asyncio.sleep(2)
 
         if err == "e_csrf_check_fail":
@@ -376,8 +469,13 @@ class ZteAdapter:
 
     async def get_status(self) -> dict:
         async with self._client() as cli:
-            await self._login(cli)
-            text = await self._wan_xml(cli)
+            try:
+                await self._login(cli)
+                text = await self._wan_xml(cli)
+            finally:
+                # 巡天对同时登录的会话数有上限，不登出的话每轮检测都占一个名额，
+                # 攒够了就回 e_exceed_max_user_preempt（登录直接被拒）
+                await self._logout(cli)
         block, inst = "", ""
         for tag in ("OBJ_ETHWANCPPP_ID", "OBJ_ETHWANCIP_ID"):
             found = _zte_block(text, tag)
@@ -433,6 +531,8 @@ class ZteAdapter:
                 )
             except httpx.HTTPError as exc:
                 raise AdapterError(f"重拨请求发送失败：{exc}") from exc
+            finally:
+                await self._logout(cli)
         text = r.text.lstrip()
         if text.startswith("<!") or text[:15].lower().startswith("<html"):
             raise AdapterError("重拨被拒绝：会话失效或 WAN_INST 不对（一般填 wan1）")
