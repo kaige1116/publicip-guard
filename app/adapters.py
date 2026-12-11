@@ -164,9 +164,60 @@ def _zte_val(block: str, field: str) -> str:
     return m.group(1).strip() if m else ""
 
 
+def _zte_params(block: str) -> dict:
+    """把 <ParaName>X</ParaName><ParaValue>Y</ParaValue> 解析成字典。
+
+    这是巡天 E2631（SoftwareVer V1.0.0.8B8.8000）WAN 数据的真实形态：
+    IPAddress、ConnStatus、Gua1 这些都是 ParaName 的值，不是标签名。
+    早先按 <IPAddress>...</IPAddress> 去取值，必然全部读成空，
+    界面就显示成「WAN IPv4 —、判定拨号未上线」，实测 2026-12-12 用真机 XML 确认。
+    """
+    out: dict[str, str] = {}
+    for m in re.finditer(
+        r"<ParaName>\s*([^<]*?)\s*</ParaName>\s*<ParaValue>\s*([^<]*?)\s*</ParaValue>",
+        block,
+        re.S,
+    ):
+        out[m.group(1)] = m.group(2)
+    return out
+
+
+def _zte_get(block: str, params: dict, *names: str) -> str:
+    """按顺序取值：先查 ParaName 字典，再兼容老固件的直白标签写法。"""
+    for name in names:
+        val = params.get(name)
+        if val:
+            return val
+        val = _zte_val(block, name)
+        if val:
+            return val
+    return ""
+
+
+def _first_global_ipv6(*values: str) -> str | None:
+    """从若干候选字符串里挑第一个全球 IPv6（跳过 ::、fe80:: 这类）。"""
+    for val in values:
+        if not val:
+            continue
+        try:
+            ip = ipaddress.ip_address(val.split("/")[0])
+        except ValueError:
+            continue
+        if ip.version == 6 and not ip.is_link_local and not ip.is_loopback:
+            return str(ip)
+    return None
+
+
 def _zte_any_ipv4(text: str) -> str | None:
-    """兜底：整篇里找第一个 <IPAddress>。"""
+    """兜底：整篇里找第一个 IPAddress（标签式或 ParaName 式都认）。"""
     m = re.search(r"<IPAddress\b[^>]*>\s*(\d{1,3}(?:\.\d{1,3}){3})\s*</IPAddress>", text, re.S)
+    if m:
+        return m.group(1)
+    m = re.search(
+        r"<ParaName>\s*IPAddress\s*</ParaName>\s*<ParaValue>\s*(\d{1,3}(?:\.\d{1,3}){3})\s*</ParaValue>",
+        text,
+        re.S,
+    )
     return m.group(1) if m else None
 
 
@@ -176,14 +227,17 @@ class ZteAdapter:
     流程：
         1. GET  /?_type=loginsceneData&_tag=login_token_json  拿 logintoken
         2. POST /?_type=loginData&_tag=login_entry            Password = sha256(明文密码 + logintoken)
-        3. GET  /?_type=vueData&_tag=home_internetreg_lua     读 WAN 状态（XML）
+        3. GET  /?_type=hiddenData&_tag=vue_userif_data       会话体检（会话数满时这里出 LOGIN_PREEMPT_ID）
+        4. GET  /?_type=vueData&_tag=home_internetreg_lua     读 WAN 状态（XML）
            POST 同一地址 IF_ACTION=PPPONRECONNECT&WAN_INST=wan1  触发重新拨号
     """
 
     TOKEN_PATH = "/?_type=loginsceneData&_tag=login_token_json"
     LOGIN_PATH = "/?_type=loginData&_tag=login_entry"
     WAN_PATH = "/?_type=vueData&_tag=home_internetreg_lua"
-    # 会话数超上限时先抢占一个旧会话再登录（前端点「提交」走的就是这支）
+    # 会话体检：前端登录成功后紧接着读的就是这支
+    USERIF_PATH = "/?_type=hiddenData&_tag=vue_userif_data"
+    # 会话数超上限时抢占一个旧会话（前端点「提交」走的就是这支）
     PREEMPT_PATH = "/?_type=loginData&_tag=login_preempt"
     # 主动登出，把会话名额还回去；不登出的话每次检测都占一个，几轮就满
     LOGOUT_PATH = "/?_type=vueData&_tag=vue_logout_data"
@@ -278,6 +332,23 @@ class ZteAdapter:
         msg = str(data.get("loginErrMsg") or data.get("promptMsg") or "")
         return err, max(wait, 0), msg, str(data.get("sess_token") or "")
 
+    @staticmethod
+    def _login_ok(data: Any) -> bool:
+        """判断登录响应是否代表「登录成功」。
+
+        对着官方前端 app.js 的 oa() 还原：
+            e.login_need_refresh ? "success" : ...
+        即 login_need_refresh:true 就是成功。真机在「会话数已满」时返回的
+            {"login_need_refresh":true,"sess_token":"...","loginErrType":"e_exceed_max_user_preempt"}
+        也是成功（只是会话处于待抢占状态），所以绝不能把 e_exceed_max_user_preempt
+        当致命错误——那样永远登不上来。
+        """
+        if not isinstance(data, dict):
+            return False
+        if data.get("login_need_refresh"):
+            return True
+        return not data.get("loginErrType") and not data.get("loginErrMsg")
+
     # 固件能正常返回的登录错误码，其余一律视为固件异常
     KNOWN_LOGIN_ERR = {
         "",
@@ -289,38 +360,46 @@ class ZteAdapter:
 
     @staticmethod
     def _preempt_sessid(text: str, data: Any) -> str:
-        """从「会话已满」的回包里抠出要抢占的 preempt_sessid。
+        """从「会话数已满」的响应里抠出要抢占的 preempt_sessid。
 
-        固件有两种回包形态：JSON 里带字段，或者整段 XML 的 <LOGIN_PREEMPT_ID> 块。
-        两种都试，取到就返回，取不到返回空串。
+        真机回包（vue_userif_data）实测长这样：
+            <LOGIN_PREEMPT_ID><Instance><ParaName>preempt_sessid</ParaName>
+            <ParaValue>0338e823d761...1105</ParaValue>...
+        所以主路径是 ParaName 字典，其余写法只是兜底。
         """
+        block = _zte_block(text or "", "LOGIN_PREEMPT_ID")
+        if block:
+            val = _zte_params(block).get("preempt_sessid")
+            if val:
+                return val
         if isinstance(data, dict):
             for key in ("preempt_sessid", "preemptSessid", "sessid", "sess_id"):
                 val = data.get(key)
                 if isinstance(val, (str, int)) and str(val):
                     return str(val)
-            node = data.get("LOGIN_PREEMPT_ID") or data.get("login_preempt_id")
-            if isinstance(node, dict):
-                for key in ("preempt_sessid", "sessid"):
-                    if node.get(key):
-                        return str(node[key])
-            if isinstance(node, list):
-                for item in node:
-                    if isinstance(item, dict) and item.get("preempt_sessid"):
-                        return str(item["preempt_sessid"])
         for pattern in (
             r"<preempt_sessid>\s*([^<\s]+)\s*</preempt_sessid>",
             r'name="preempt_sessid"\s+value="?([^"\s/>]+)',
-            r"<ParaName>preempt_sessid</ParaName>\s*<ParaValue>\s*([^<\s]+)\s*</ParaValue>",
             r"preempt_sessid[\"'\s]*[:=]\s*[\"']?([0-9A-Za-z_\-]{6,})",
         ):
-            m = re.search(pattern, text, re.I)
+            m = re.search(pattern, text or "", re.I)
             if m:
                 return m.group(1)
         return ""
 
-    async def _preempt(self, cli: httpx.AsyncClient, sessid: str, tmp: str) -> bool:
-        """抢占指定会话。成功返回 True。"""
+    async def _userif(self, cli: httpx.AsyncClient) -> str:
+        """读会话体检接口（就是登录后前台立刻拉的那支）。"""
+        r = await self._get(cli, self.USERIF_PATH)
+        if not self._looks_like_xml(r.text):
+            raise AdapterError("读取会话状态被跳回登录页，登录没有真正生效")
+        return r.text
+
+    async def _preempt(self, cli: httpx.AsyncClient, sessid: str) -> bool:
+        """抢占指定会话。成功返回 True。
+
+        真机成功回包：{"loginErrType":"","login_need_refresh":true}（45 字符），
+        之后 vue_userif_data 里的 <LOGIN_PREEMPT_ID> 块消失、出现 <OBJ_USERIF_ID>。
+        """
         try:
             r = await cli.post(
                 self.base + self.PREEMPT_PATH,
@@ -328,16 +407,49 @@ class ZteAdapter:
                     "preempt_sessid": sessid,
                     "action": "preempt",
                     # 拦截器给所有 POST 追加的令牌
-                    "_sessionTOKEN": tmp,
+                    "_sessionTOKEN": self._tmp,
                 },
             )
         except httpx.HTTPError:
             return False
-        text = r.text or ""
+        text = (r.text or "").strip()
+        if text.lower().startswith("<html"):
+            return False
         if "IF_ERRORSTR" in text and "SUCC" not in text.upper():
             return False
-        # 抢占了别人的会话后，自己的登录态要重新建立，所以这里只看请求是否被受理
-        return not text.lstrip().lower().startswith("<html")
+        return True
+
+    async def _ensure_session(self, cli: httpx.AsyncClient) -> None:
+        """确认会话真的能用了，必要时抢占一个旧会话。
+
+        巡天对同时登录的会话数有上限。满的时候登录依然会成功返回
+        login_need_refresh:true，但这场会话是「待抢占」状态，读 WAN 会被拒。
+        判据只有一个：vue_userif_data 里是否出现 <LOGIN_PREEMPT_ID> 块。
+        """
+        for _ in range(3):
+            text = await self._userif(cli)
+            if "<LOGIN_PREEMPT_ID" not in text:
+                return
+            block = _zte_block(text, "LOGIN_PREEMPT_ID") or ""
+            params = _zte_params(block)
+            sessid = params.get("preempt_sessid") or self._preempt_sessid(text, None)
+            if not sessid:
+                raise AdapterError(
+                    "中兴路由器同时登录的会话数已达上限，且回包里没有可抢占的会话 ID："
+                    "请先在浏览器里退出路由器后台再试"
+                )
+            who = params.get("preempt_ip") or params.get("preempt_mac") or "未知设备"
+            log.warning("巡天会话数已满，抢占 %s 上的旧会话后继续", who)
+            if not await self._preempt(cli, sessid):
+                raise AdapterError(
+                    f"中兴路由器会话数已达上限，抢占 {who} 上的旧会话失败："
+                    "请先在浏览器里退出路由器后台再试"
+                )
+        # 抢占后仍然报满，说明被别的会话反复顶掉
+        raise AdapterError(
+            "中兴路由器会话数一直处于占满状态，抢占三次仍未成功："
+            "请先在浏览器里退出路由器后台，或调大检测间隔"
+        )
 
     async def _logout(self, cli: httpx.AsyncClient) -> None:
         """主动登出。失败无所谓，纯粹是为了不把会话名额占满。"""
@@ -350,7 +462,7 @@ class ZteAdapter:
             pass
 
     async def _login_once(self, cli: httpx.AsyncClient, user: str, raw_pwd: str):
-        """取令牌 + 提交一次登录，返回 (错误码, 锁定秒数, 错误文案, sess_token, tmp, 响应)。"""
+        """取令牌 + 提交一次登录，返回 (错误码, 锁定秒数, 错误文案, sess_token, tmp, 响应, JSON)。"""
         r = await self._get(cli, self.TOKEN_PATH)
         try:
             info = r.json() or {}
@@ -404,28 +516,31 @@ class ZteAdapter:
         if not raw_pwd:
             raise AdapterError("还没填路由器管理密码（填管理后台的登录密码明文）")
 
+        last = None
         # 固件偶尔会吐一个谁也没见过的 loginErrType，那多半是它自己的 web 服务抽风
         # 而不是我们的参数错。这种情况换新令牌重试，并把原始响应打进日志便于定位。
         for attempt in (1, 2, 3):
             err, wait, msg, sess, tmp, resp, data = await self._login_once(cli, user, raw_pwd)
+            last = (err, wait, msg, sess, tmp, resp, data)
 
-            # 会话数已满：先抢占一个旧会话，再重新登录（要放在「已知错误码」判断之前）
-            if err == "e_exceed_max_user_preempt" or "LOGIN_PREEMPT_ID" in (resp.text or ""):
-                sessid = self._preempt_sessid(resp.text or "", data)
-                if not sessid:
-                    raise AdapterError(
-                        "中兴路由器登录被拒：同时登录的会话数已达上限"
-                        "（固件回 e_exceed_max_user_preempt），且回包里没带可抢占的会话 ID。"
-                        "请先在浏览器里退出路由器后台，或等旧会话超时后再试"
-                    )
-                log.warning("巡天会话数已满，抢占会话 %s 后重试登录", sessid)
-                if await self._preempt(cli, sessid, tmp):
-                    continue
+            if self._login_ok(data):
+                self._sess = sess or tmp
+                # POST 类请求（重拨、抢占）用这颗令牌，实测只有它能触发真实动作
+                self._tmp = tmp
+                # 会话数满时会话是「待抢占」状态，这里顺手抢掉，否则后面读 WAN 会被拒
+                await self._ensure_session(cli)
+                return
+
+            if err == "e_csrf_check_fail":
                 raise AdapterError(
-                    "中兴路由器登录被拒：会话数已达上限，抢占旧会话失败。"
-                    "请先在浏览器里退出路由器后台再试"
+                    "中兴路由器拒绝了这次登录（页面过期 / CSRF 校验失败）："
+                    "请求头或会话令牌没带上，可先用浏览器登录一次确认后台能进"
                 )
-
+            if err == "e_login_locked_tips" or wait > 0:
+                raise AdapterError(
+                    f"中兴路由器因连续登录失败被临时锁定，需等待约 {wait or 60} 秒；"
+                    "锁定期间任何登录都会失败，请稍后再点检查"
+                )
             if err in self.KNOWN_LOGIN_ERR:
                 break
             log.warning(
@@ -435,31 +550,17 @@ class ZteAdapter:
             if attempt < 3:
                 await asyncio.sleep(2)
 
-        if err == "e_csrf_check_fail":
-            raise AdapterError(
-                "中兴路由器拒绝了这次登录（页面过期 / CSRF 校验失败）："
-                "请求头或会话令牌没带上，可先用浏览器登录一次确认后台能进"
-            )
-        if wait > 0 or err == "e_login_locked_tips":
-            raise AdapterError(
-                f"中兴路由器因连续登录失败被临时锁定，需等待约 {wait or 60} 秒；"
-                "锁定期间任何登录都会失败，请稍后再点检查"
-            )
-        if err or msg:
-            detail = msg or err
-            extra = ""
-            if err not in self.KNOWN_LOGIN_ERR:
-                # 把固件原话带出来，否则界面上只剩一个 e_xxx，等于没信息
-                raw = re.sub(r"\s+", " ", resp.text)[:200]
-                extra = f"（固件原始响应：{raw}）"
-            raise AdapterError(
-                f"中兴路由器登录失败（用户名 {user}）：{detail}{extra}。"
-                "密码要填管理后台的登录密码明文，不要填 Wi-Fi 密码"
-            )
-        # 既无错误码也无错误文案，才算真登录成功
-        self._sess = sess or tmp
-        # POST 类请求（重拨）用这颗令牌，实测只有它能触发真实重拨
-        self._tmp = tmp
+        err, wait, msg, sess, tmp, resp, data = last
+        detail = msg or err or "未知错误"
+        extra = ""
+        if err not in self.KNOWN_LOGIN_ERR:
+            # 把固件原话带出来，否则界面上只剩一个 e_xxx，等于没信息
+            raw = re.sub(r"\s+", " ", resp.text)[:200]
+            extra = f"（固件原始响应：{raw}）"
+        raise AdapterError(
+            f"中兴路由器登录失败（用户名 {user}）：{detail}{extra}。"
+            "密码要填管理后台的登录密码明文，不要填 Wi-Fi 密码"
+        )
 
     async def _wan_xml(self, cli: httpx.AsyncClient) -> str:
         r = await self._get(cli, self.WAN_PATH)
@@ -496,22 +597,32 @@ class ZteAdapter:
                 "路由器没有返回 WAN 接口信息：可能工作在桥接模式（此时拨号在光猫上）、"
                 "上网方式未配置，或固件改版换了标签名"
             )
-        wan4 = _zte_val(block, "IPAddress") or None
-        conn = _zte_val(block, "ConnStatus")
-        wan6 = _zte_val(block, "GUA") or None
+
+        params = _zte_params(block)
+        wan4 = _zte_get(block, params, "IPAddress") or _zte_any_ipv4(text) or None
+        conn = _zte_get(block, params, "ConnStatus")
+        # 巡天 IPv6 在 PPP 块里叫 Gua1（不是 GUA），另有 Pd 是下发的 PD 前缀
+        wan6 = _first_global_ipv6(
+            _zte_get(block, params, "Gua1"),
+            _zte_get(block, params, "GUA"),
+            _zte_get(block, params, "Gua2"),
+            _zte_get(block, params, "Gua3"),
+        )
         return {
             "up": conn.lower() == "connected" or bool(wan4),
             "wan4": wan4,
             "wan6": wan6,
             "raw": {
-                "instance": inst,
+                "instance": _zte_get(block, params, "_InstID") or inst,
                 "conn_status": conn,
                 "ip": wan4,
-                "gateway": _zte_val(block, "GateWay"),
-                "mask": _zte_val(block, "SubnetMask"),
-                "uplink_sec": _zte_val(block, "UpTime"),
-                "mode": _zte_val(block, "TransType"),
-                "error": _zte_val(block, "ConnError"),
+                "gateway": _zte_get(block, params, "GateWay"),
+                "mask": _zte_get(block, params, "SubnetMask"),
+                "uplink_sec": _zte_get(block, params, "UpTime"),
+                "mode": _zte_get(block, params, "TransType"),
+                "error": _zte_get(block, params, "ConnError"),
+                "prefix": _zte_get(block, params, "Pd"),
+                "pppoe_user": _zte_get(block, params, "UserName"),
             },
         }
 
