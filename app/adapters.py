@@ -173,6 +173,8 @@ class ZteAdapter:
 
     def __init__(self, cfg: dict):
         self.c = cfg
+        # 登录后拿到的会话令牌，后续 POST 要当 _sessionTOKEN 带上
+        self._sess = ""
 
     @property
     def base(self) -> str:
@@ -229,12 +231,16 @@ class ZteAdapter:
 
     @staticmethod
     def _login_result(resp: httpx.Response) -> tuple:
-        """解析登录响应，返回 (错误类型, 等待秒数, 服务端原文, 会话令牌)。
+        """解析登录响应，返回 (错误类型, 锁定秒数, 服务端原文, sess_token)。
 
-        巡天固件登录成功时返回 {"sess_token": "..."}，失败时 loginErrType 区分原因：
-        e_csrf_check_fail   CSRF 校验没过（缺 Referer / 用户名为空）
-        e_login_locked_tips 连续失败被锁，lockingTime 是剩余秒数
-        其它一般是密码错误。
+        实测密码错时的原始响应：
+            {"lockingTime":-1,"sess_token":"8936...","promptMsg":"",
+             "loginErrMsg":"密码错误，请重新输入","loginErrType":"e_invalid_user_pwd"}
+
+        两个踩过的坑：
+        1. 失败时 sess_token 也可能非空，所以「拿到 sess_token」不等于登录成功；
+           只有既没有 loginErrType、也没有 loginErrMsg 才算成功。
+        2. 未锁定时 lockingTime 是 -1，锁定中才是剩余秒数（正数）。
         """
         try:
             data = resp.json() or {}
@@ -244,19 +250,24 @@ class ZteAdapter:
             return "e_not_json", 0, resp.text[:120], ""
         err = str(data.get("loginErrType") or "")
         try:
-            wait = int(data.get("lockingTime") or 0)
+            wait = int(data.get("lockingTime") or -1)
         except (TypeError, ValueError):
-            wait = 0
-        sess = str(data.get("sess_token") or data.get("_sessionToken") or "")
-        # 未失败时 lockingTime 是 -1 或 0，只有锁定状态才是正数
-        return err, wait if wait > 0 else 0, str(data.get("loginErrMsg") or ""), sess
+            wait = -1
+        msg = str(data.get("loginErrMsg") or data.get("promptMsg") or "")
+        return err, max(wait, 0), msg, str(data.get("sess_token") or "")
 
     async def _login(self, cli: httpx.AsyncClient) -> None:
-        """登录。成功与否只看登录接口自己的返回，不再靠「再读一次 WAN」猜测。
+        """登录。请求体末尾必须带 _sessionTOKEN，否则固件判「页面过期」。
 
-        顺带一说：密码算法是对着官方前端 app.js 的登录函数写的——
-        Password = sha256(明文密码 + logintoken)，字段
-        Username / Password / action=login / Frm_Logintoken / captchaCode。
+        完整流程是对着官方前端 app.js 的登录函数 + 全局 axios 拦截器还原的：
+            GET  /?_type=loginsceneData&_tag=login_token_json
+                 → {"logintoken":"...","_sessionToken":"..."}
+            POST /?_type=loginData&_tag=login_entry
+                 Username=admin&Password=sha256(明文+logintoken)&action=login
+                 &Frm_Logintoken=&captchaCode=&_sessionTOKEN=<_sessionToken>
+
+        拦截器那段原文是：`t+="_sessionTOKEN="+g_sessionTmpToken`，
+        对所有 POST 都生效，不只是登录。
         """
         user = self.c.get("username") or "admin"
         raw_pwd = self.c.get("password") or ""
@@ -265,9 +276,15 @@ class ZteAdapter:
 
         r = await self._get(cli, self.TOKEN_PATH)
         try:
-            token = str(r.json().get("logintoken") or "")
+            info = r.json() or {}
         except ValueError as exc:
             raise AdapterError("取登录令牌失败：返回的不是 JSON，可能不是中兴固件") from exc
+        token = str(info.get("logintoken") or "")
+        tmp = str(info.get("_sessionToken") or "")
+        if not token:
+            raise AdapterError(
+                "取登录令牌失败：响应里没有 logintoken，可能不是中兴固件或固件已改版"
+            )
 
         pwd = hashlib.sha256((raw_pwd + token).encode()).hexdigest()
         resp = await cli.post(
@@ -278,6 +295,8 @@ class ZteAdapter:
                 "action": "login",
                 "Frm_Logintoken": "",
                 "captchaCode": "",
+                # 官方前端给所有 POST 追加的字段，缺了会被判「页面过期」
+                "_sessionTOKEN": tmp,
             },
         )
         err, wait, msg, sess = self._login_result(resp)
@@ -285,19 +304,21 @@ class ZteAdapter:
         if err == "e_csrf_check_fail":
             raise AdapterError(
                 "中兴路由器拒绝了这次登录（页面过期 / CSRF 校验失败）："
-                "多半是用户名留空或固件版本不同，先用浏览器登录一次确认后台能进"
+                "请求头或会话令牌没带上，可先用浏览器登录一次确认后台能进"
             )
-        if err == "e_login_locked_tips":
+        if wait > 0 or err == "e_login_locked_tips":
             raise AdapterError(
                 f"中兴路由器因连续登录失败被临时锁定，需等待约 {wait or 60} 秒；"
                 "锁定期间任何登录都会失败，请稍后再点检查"
             )
-        if err or not sess:
-            detail = msg or err or "没有拿到 sess_token"
+        if err or msg:
+            detail = msg or err
             raise AdapterError(
                 f"中兴路由器登录失败（用户名 {user}）：{detail}。"
                 "密码要填管理后台的登录密码明文，不要填 Wi-Fi 密码"
             )
+        # 既无错误码也无错误文案，才算真登录成功；后续 POST 用这个令牌
+        self._sess = sess or tmp
 
     async def _wan_xml(self, cli: httpx.AsyncClient) -> str:
         r = await self._get(cli, self.WAN_PATH)
@@ -346,7 +367,11 @@ class ZteAdapter:
             try:
                 r = await cli.post(
                     self.base + self.WAN_PATH,
-                    data={"IF_ACTION": "PPPONRECONNECT", "WAN_INST": inst},
+                    data={
+                        "IF_ACTION": "PPPONRECONNECT",
+                        "WAN_INST": inst,
+                        "_sessionTOKEN": self._sess,
+                    },
                 )
             except httpx.HTTPError as exc:
                 raise AdapterError(f"重拨请求发送失败：{exc}") from exc
@@ -415,8 +440,16 @@ async def _probe_zte(host: str, port: int) -> dict:
     url = f"http://{host}:{port}{ZteAdapter.TOKEN_PATH}&_={int(time.time() * 1000)}"
     out: dict[str, Any] = {"ok": False}
     try:
+        # 实测：不带 Referer / X-Requested-With 时这个接口直接回 404，
+        # 会漏判成「不是中兴」
         async with httpx.AsyncClient(
-            timeout=4, follow_redirects=True, headers={"User-Agent": _UA}
+            timeout=4,
+            follow_redirects=True,
+            headers={
+                "User-Agent": _UA,
+                "Referer": f"http://{host}:{port}/",
+                "X-Requested-With": "XMLHttpRequest",
+            },
         ) as cli:
             r = await cli.get(url)
             data = r.json()
