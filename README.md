@@ -88,7 +88,9 @@ tracert -d -h 3 223.5.5.5      # Windows
 curl -s http://192.168.5.1/ | grep -o '<title>[^<]*'
 
 # 中兴原厂固件：取登录令牌应该返回 JSON
-curl -s "http://192.168.5.1/?_type=loginsceneData&_tag=login_token_json&_=$(date +%s%3N)"
+# 注意必须带 Referer 和 X-Requested-With，否则这个接口直接回 404
+curl -s "http://192.168.5.1/?_type=loginsceneData&_tag=login_token_json&_=$(date +%s%3N)" \
+  -H "Referer: http://192.168.5.1/" -H "X-Requested-With: XMLHttpRequest"
 ```
 
 第一条返回 `中兴智能路由器`、第二条返回 `{"_sessionToken":"...","logintoken":"..."}`，就走 `zte` 适配器；若返回 LuCI 页面、`POST /ubus` 能返回 JSON，则是 OpenWrt 系，走 `ubus` 适配器。
@@ -128,9 +130,9 @@ curl -s -u admin:你的网页密码 -X POST http://<守卫地址>:8080/api/probe
 | 步骤 | 接口 | 参数 |
 | --- | --- | --- |
 | 取令牌 | `GET /?_type=loginsceneData&_tag=login_token_json` | 返回 `logintoken` |
-| 登录 | `POST /?_type=loginData&_tag=login_entry` | `Username` / `Password`=`sha256(明文密码+logintoken)` / `action=login` |
+| 登录 | `POST /?_type=loginData&_tag=login_entry` | `Username` / `Password`=`sha256(明文密码+logintoken)` / `action=login` / `_sessionTOKEN`=上一步的 `_sessionToken` |
 | 读状态 | `GET /?_type=vueData&_tag=home_internetreg_lua` | 返回 XML，取 `OBJ_ETHWANCPPP_ID` 里的 `IPAddress`、`ConnStatus` |
-| 重拨 | `POST /?_type=vueData&_tag=home_internetreg_lua` | `IF_ACTION=PPPONRECONNECT` / `WAN_INST=wan1` |
+| 重拨 | `POST /?_type=vueData&_tag=home_internetreg_lua` | `IF_ACTION=PPPONRECONNECT` / `WAN_INST=wan1` / `_sessionTOKEN` |
 
 配置填法：
 
@@ -141,22 +143,33 @@ curl -s -u admin:你的网页密码 -X POST http://<守卫地址>:8080/api/probe
 - 密码：**路由器管理密码的明文**，程序自己算 SHA256
 - WAN 实例：`wan1`（双 WAN 的第二条是 `wan2`）
 
-登录细节是从官方前端 `app.js` 的登录函数里逐字对出来的：`Password = sha256(明文密码 + logintoken)`，请求体是 `Username` / `Password` / `action=login` / `Frm_Logintoken`（空串）/ `captchaCode`（空串）。
+登录细节是从官方前端 `app.js` 的登录函数 + 全局 axios 请求拦截器里逐字对出来的，**实测跑通**：
 
-两个实测过的坑：
+```
+GET  /?_type=loginsceneData&_tag=login_token_json
+     → {"logintoken":"14225288","_sessionToken":"206093102018024121972581"}
 
-- **账号不能为空**。网页上虽然只有一个密码框，但接口层 `Username` 传空串会被固件判成 `e_csrf_check_fail`（页面过期），填 `admin` 就过。适配器在用户名为空时会自动补 `admin`。
-- **必须带 `Referer` 和 `Origin`**，且 `Origin` 不能带 `:80` 端口。固件是对整串做比对的，写成 `http://ip:80` 同样会被判「页面过期」。适配器已经按浏览器的写法处理。
+POST /?_type=loginData&_tag=login_entry
+     Username=admin&Password=sha256(明文密码+logintoken)&action=login
+     &Frm_Logintoken=&captchaCode=&_sessionTOKEN=<_sessionToken>
+```
 
-登录是否成功，**只看登录接口自己的返回**（返回里有没有 `sess_token`），不再靠「再读一次 WAN 状态」猜——之前那样只要 WAN 那次读取被拒，就会误报成「密码不对」。
+三个实测过的坑，前两个是真正导致「明明密码对却登不上」的原因：
 
-失败时按服务端返回分三类：
+- **请求体末尾必须带 `_sessionTOKEN`**。拦截器原文是 `t+="_sessionTOKEN="+g_sessionTmpToken`，对所有 POST 生效。缺了它固件直接判 `e_csrf_check_fail`（页面过期），跟密码对不对无关。
+- **失败时 `sess_token` 也是非空的**。密码错时固件回的是 `{"lockingTime":-1,"sess_token":"8936...","loginErrMsg":"密码错误，请重新输入","loginErrType":"e_invalid_user_pwd"}`，所以「拿到 sess_token」不能当成功标志；只有既没有 `loginErrType`、也没有 `loginErrMsg` 才算登录成功。
+- **必须带 `Referer` 和 `Origin`**，且 `Origin` 不能带 `:80` 端口。固件对整串做比对，写成 `http://ip:80` 同样会被判「页面过期」。另外取令牌接口在缺 `Referer` / `X-Requested-With` 时会直接返回 **404**，自动识别会被带偏。
+
+账号一栏虽然网页上只有一个密码框，但接口层 `Username` 不能为空（空串判 `e_csrf_check_fail`），适配器在为空时自动补 `admin`。
+
+失败时按服务端返回分四类：
 
 | 服务端返回 | 界面提示 | 含义 |
 | --- | --- | --- |
-| `e_csrf_check_fail` | 拒绝了这次登录（页面过期 / CSRF 校验失败） | 请求头或用户名为空，与密码无关，不重试 |
-| `e_login_locked_tips` | 因连续登录失败被临时锁定，等待约 N 秒 | 已进入锁定窗口，再试只会继续失败 |
-| 其它 / 没有 `sess_token` | 登录失败，附服务端原文 | 密码错，或填的是 Wi-Fi 密码而非后台密码 |
+| `e_csrf_check_fail` | 拒绝了这次登录（页面过期 / CSRF 校验失败） | `_sessionTOKEN` / 请求头没带上，与密码无关 |
+| `e_login_locked_tips`（`lockingTime>0`） | 因连续登录失败被临时锁定，等待约 N 秒 | 已进入锁定窗口，再试只会继续失败 |
+| `e_invalid_user_pwd` | 登录失败，附「密码错误，请重新输入」 | 密码不对，或填的是 Wi-Fi 密码而非后台密码 |
+| 非 JSON / 其它 | 登录失败，附服务端原文 | 固件改版或填错了地址 |
 
 连续输错会触发锁定（实测封 `60` 秒级窗口），锁定期间连浏览器也登不进去，所以别在密码不确定时反复点「测试连接」。
 
