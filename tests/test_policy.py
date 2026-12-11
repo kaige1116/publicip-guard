@@ -228,6 +228,36 @@ check("手动重启会压住最小间隔", main.state.last_action_ts > 0, str(ma
 r = main.restart_guard(cfg2, "cgnat")
 check("手动重启后自动策略被间隔拦住", r is not None and "最小间隔" in r, str(r))
 
+print("=== 4. 重启打到哪台设备（防打错）===")
+# 前面几节把 main.get_adapter 换成了假适配器，这里换回真的
+from adapters import UbusAdapter, ZteAdapter, get_adapter as real_get_adapter  # noqa: E402
+
+main.get_adapter = real_get_adapter
+# 4a 适配器工厂按 type 分发，不能“看地址猜”
+ubus_ad = {"type": "ubus", "host": "192.168.5.5", "username": "root",
+           "password": "x", "iface": "wan", "http_port": 80}
+zte_ad = {"type": "zte", "host": "192.168.5.1", "username": "admin",
+          "password": "x", "iface": "wan1", "http_port": 80}
+check("type=ubus 走 UbusAdapter",
+      isinstance(main.get_adapter(ubus_ad), UbusAdapter), type(main.get_adapter(ubus_ad)).__name__)
+check("type=zte 走 ZteAdapter",
+      isinstance(main.get_adapter(zte_ad), ZteAdapter), type(main.get_adapter(zte_ad)).__name__)
+
+# 4b 重启目标取的是「已保存的配置」，页面没保存就改下拉不会影响后端
+main.CFG_PATH.parent.mkdir(parents=True, exist_ok=True)
+main.CFG_PATH.write_text(json.dumps({"adapter": ubus_ad}), "utf-8")
+tgt = main.restart_target(main.load_cfg())
+check("保存成 OpenWrt 后目标是 .5", tgt["host"] == "192.168.5.5" and tgt["type"] == "ubus", str(tgt))
+main.CFG_PATH.write_text(json.dumps({"adapter": zte_ad}), "utf-8")
+tgt = main.restart_target(main.load_cfg())
+check("换成中兴后目标是 .1", tgt["host"] == "192.168.5.1" and tgt["type"] == "zte", str(tgt))
+main.CFG_PATH.unlink()
+
+# 4c /api/status 要带 target，页面靠它显示“到底会重启哪台”
+st = asyncio.run(main.api_status("admin"))
+check("/api/status 返回重启目标", st.get("target", {}).get("host") == "192.168.5.1",
+      str(st.get("target")))
+
 print()
 print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
 sys.exit(0 if not FAIL else 1)
