@@ -24,6 +24,8 @@ from typing import Any
 
 import httpx
 
+log = logging.getLogger("publicip-guard.adapters")
+
 # paramiko 连接失败时会往 stderr 打完整 traceback，这里静音，错误由我们统一转述
 logging.getLogger("paramiko").setLevel(logging.CRITICAL)
 
@@ -272,29 +274,19 @@ class ZteAdapter:
         msg = str(data.get("loginErrMsg") or data.get("promptMsg") or "")
         return err, max(wait, 0), msg, str(data.get("sess_token") or "")
 
-    async def _login(self, cli: httpx.AsyncClient) -> None:
-        """登录。请求体末尾必须带 _sessionTOKEN，否则固件判「页面过期」。
+    # 固件能正常返回的登录错误码，其余一律视为固件异常
+    KNOWN_LOGIN_ERR = {"", "e_csrf_check_fail", "e_login_locked_tips", "e_invalid_user_pwd"}
 
-        完整流程是对着官方前端 app.js 的登录函数 + 全局 axios 拦截器还原的：
-            GET  /?_type=loginsceneData&_tag=login_token_json
-                 → {"logintoken":"...","_sessionToken":"..."}
-            POST /?_type=loginData&_tag=login_entry
-                 Username=admin&Password=sha256(明文+logintoken)&action=login
-                 &Frm_Logintoken=&captchaCode=&_sessionTOKEN=<_sessionToken>
-
-        拦截器那段原文是：`t+="_sessionTOKEN="+g_sessionTmpToken`，
-        对所有 POST 都生效，不只是登录。
-        """
-        user = self.c.get("username") or "admin"
-        raw_pwd = self.c.get("password") or ""
-        if not raw_pwd:
-            raise AdapterError("还没填路由器管理密码（填管理后台的登录密码明文）")
-
+    async def _login_once(self, cli: httpx.AsyncClient, user: str, raw_pwd: str):
+        """取令牌 + 提交一次登录，返回 (错误码, 锁定秒数, 错误文案, sess_token, tmp, 响应)。"""
         r = await self._get(cli, self.TOKEN_PATH)
         try:
             info = r.json() or {}
         except ValueError as exc:
-            raise AdapterError("取登录令牌失败：返回的不是 JSON，可能不是中兴固件") from exc
+            raise AdapterError(
+                f"取登录令牌失败：返回的不是 JSON（原文 {' '.join(r.text.split())[:120]}），"
+                "可能不是中兴固件"
+            ) from exc
         token = str(info.get("logintoken") or "")
         tmp = str(info.get("_sessionToken") or "")
         if not token:
@@ -316,6 +308,39 @@ class ZteAdapter:
             },
         )
         err, wait, msg, sess = self._login_result(resp)
+        return err, wait, msg, sess, tmp, resp
+
+    async def _login(self, cli: httpx.AsyncClient) -> None:
+        """登录。请求体末尾必须带 _sessionTOKEN，否则固件判「页面过期」。
+
+        完整流程是对着官方前端 app.js 的登录函数 + 全局 axios 拦截器还原的：
+            GET  /?_type=loginsceneData&_tag=login_token_json
+                 → {"logintoken":"...","_sessionToken":"..."}
+            POST /?_type=loginData&_tag=login_entry
+                 Username=admin&Password=sha256(明文+logintoken)&action=login
+                 &Frm_Logintoken=&captchaCode=&_sessionTOKEN=<_sessionToken>
+
+        拦截器那段原文是：`t+="_sessionTOKEN="+g_sessionTmpToken`，
+        对所有 POST 都生效，不只是登录。
+        """
+        user = self.c.get("username") or "admin"
+        raw_pwd = self.c.get("password") or ""
+        if not raw_pwd:
+            raise AdapterError("还没填路由器管理密码（填管理后台的登录密码明文）")
+
+        # 固件偶尔会吐一个谁也没见过的 loginErrType（实测出现过以 e_exc 开头的），
+        # 那多半是它自己的 web 服务抽风而不是我们的参数错。这种情况换新令牌重试一次，
+        # 并把原始响应打进日志，省得只有一句「e_exc」没法查。
+        for attempt in (1, 2):
+            err, wait, msg, sess, tmp, resp = await self._login_once(cli, user, raw_pwd)
+            if err in self.KNOWN_LOGIN_ERR:
+                break
+            log.warning(
+                "巡天登录返回未预期结果（第 %s 次）：loginErrType=%s loginErrMsg=%s 原始响应=%s",
+                attempt, err, msg, resp.text[:400],
+            )
+            if attempt == 1:
+                await asyncio.sleep(2)
 
         if err == "e_csrf_check_fail":
             raise AdapterError(
@@ -329,8 +354,13 @@ class ZteAdapter:
             )
         if err or msg:
             detail = msg or err
+            extra = ""
+            if err not in self.KNOWN_LOGIN_ERR:
+                # 把固件原话带出来，否则界面上只剩一个 e_xxx，等于没信息
+                raw = re.sub(r"\s+", " ", resp.text)[:200]
+                extra = f"（固件原始响应：{raw}）"
             raise AdapterError(
-                f"中兴路由器登录失败（用户名 {user}）：{detail}。"
+                f"中兴路由器登录失败（用户名 {user}）：{detail}{extra}。"
                 "密码要填管理后台的登录密码明文，不要填 Wi-Fi 密码"
             )
         # 既无错误码也无错误文案，才算真登录成功
