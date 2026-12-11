@@ -218,6 +218,16 @@ rec = res["record"]
 check("恢复超时留下 error 记录", rec["verdict"] == "error" and "没有恢复响应" in rec["error"],
       str(rec))
 
+
+# 3f 手动重启：不占每日配额，但必须刷新「上次动作时间」，否则自动策略立刻再重启一次
+reset()
+main.get_adapter = lambda ad: FakeAdapter()
+asyncio.run(main._issue_restart(cfg2, count=False))
+check("手动重启不占每日配额", main.state.day_count == 0, str(main.state.day_count))
+check("手动重启会压住最小间隔", main.state.last_action_ts > 0, str(main.state.last_action_ts))
+r = main.restart_guard(cfg2, "cgnat")
+check("手动重启后自动策略被间隔拦住", r is not None and "最小间隔" in r, str(r))
+
 print()
 print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
 sys.exit(0 if not FAIL else 1)

@@ -199,9 +199,9 @@ class State:
             "utf-8",
         )
 
-    def push(self, record: dict, retention: int = HISTORY_KEEP) -> None:
+    def push(self, record: dict) -> None:
         self.history.append(record)
-        self.history = self.history[-retention:]
+        self.history = self.history[-HISTORY_KEEP:]
         self.last = record
         try:
             HIST_PATH.write_text(
@@ -400,8 +400,10 @@ async def _issue_restart(cfg: dict, count: bool) -> tuple[int, str]:
     adapter = get_adapter(cfg["adapter"])
     started = int(time.time())
     msg = await adapter.restart()  # 失败抛 AdapterError，由调用方处理
+    # 不管手动还是自动都算一次动作：手动重启后也必须压住最小间隔，
+    # 否则定时器下一轮看到还是内网就立刻再重启一次，等于连着重启两遍。
+    state.last_action_ts = time.time()
     if count:
-        state.last_action_ts = time.time()
         today = time.strftime("%Y-%m-%d")
         if state.day != today:
             state.day, state.day_count = today, 0
@@ -443,11 +445,11 @@ async def _finish_restart(cfg: dict, started: int, msg: str) -> dict:
     return {"ok": ok, "record": record, "fail_streak": state.fail_streak, "broken": state.broken}
 
 
-async def do_restart(cfg: dict, count: bool = True) -> dict:
+async def do_restart(cfg: dict) -> dict:
     """自动策略用：下发 + 等恢复走完整一轮（调度器本来就是后台跑，不怕慢）。"""
     limit = int(cfg["restart"].get("fail_limit", 3))
     try:
-        started, msg = await _issue_restart(cfg, count)
+        started, msg = await _issue_restart(cfg, count=True)
     except AdapterError as exc:
         record = {"ts": int(time.time()), "verdict": "error", "error": f"重启失败：{exc}"}
         state.fail_streak += 1
@@ -551,6 +553,9 @@ async def api_set_config(body: dict, _: str = Depends(auth)):
 
 @app.post("/api/check")
 async def api_check(_: str = Depends(auth)):
+    if state.busy:
+        # 重启期间设备本来就连不上，这时再登一次只会跟后台复检抢会话
+        raise HTTPException(409, "正在重启并等待设备恢复，请稍后")
     cfg = load_cfg()
     record = await run_check(cfg)
     state.push(record)
