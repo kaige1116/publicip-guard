@@ -36,32 +36,21 @@ WEB_PASS = os.getenv("WEB_PASS", "admin")
 DEFAULT_CFG: dict[str, Any] = {
     "interval_sec": 300,
     "probe_urls": [
-        "https://api.ipify.org",
-        "https://ipv4.icanhazip.com",
+        # 用国内纯文本回显，且优先 http：本机若挂了代理，https 的国外站点会返回代理出口，
+        # 被误判成「多层 NAT」。ipip.net 返回「当前 IP：x.x.x.x 来自于：...」，靠正则抠。
+        "http://ip.3322.net",
+        "http://members.3322.org/dyndns/getip",
         "https://myip.ipip.net",
     ],
     "probe_v6_urls": ["https://api6.ipify.org"],
     "check_ipv6": True,
     "adapter": {
-        "type": "ubus",
-        "host": "192.168.5.5",
-        "username": "root",
+        "type": "zte",
+        "host": "192.168.5.1",
+        "username": "admin",
         "password": "",
-        "iface": "wan",
+        "iface": "wan1",
         "http_port": 80,
-        "ssh_port": 22,
-        "http": {
-            "status_url": "",
-            "status_method": "GET",
-            "status_headers": {},
-            "status_body": "",
-            "wan_key": "",
-            "wan6_key": "",
-            "redial_url": "",
-            "redial_method": "POST",
-            "redial_headers": {},
-            "redial_body": "",
-        },
     },
     "redial": {
         "enabled": True,
@@ -522,7 +511,6 @@ async def api_probe(body: dict | None = None, _: str = Depends(auth)):
         return await detect_router(
             host,
             payload.get("http_port") or ad.get("http_port") or 80,
-            payload.get("ssh_port") or ad.get("ssh_port") or 22,
         )
     except AdapterError as exc:
         return {"ok": False, "error": str(exc)}
