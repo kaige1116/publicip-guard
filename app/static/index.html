@@ -46,6 +46,13 @@ input,select,textarea{width:100%;background:#0e141c;border:1px solid var(--line)
   font-family:ui-monospace,SFMono-Regular,Consolas,monospace;outline:none}
 input:focus,select:focus,textarea:focus{border-color:#2f4a66}
 textarea{resize:vertical;min-height:60px}
+/* 勾选式选项：整行 label 里塞 checkbox，不能继承上面那条 width:100% */
+.chk{display:inline-flex;align-items:center;gap:7px;margin:0;padding:7px 13px;
+  background:#0e141c;border:1px solid var(--line);border-radius:8px;
+  color:var(--txt);font-size:12.5px;cursor:pointer;user-select:none}
+.chk:hover{border-color:#2d3f52}
+.chk input{width:auto;margin:0;accent-color:var(--acc);cursor:pointer}
+.chk.on{border-color:rgba(59,157,255,.5);background:rgba(59,157,255,.1)}
 .hint{color:#5d6b7b;font-size:11.5px;margin-top:5px;line-height:1.5}
 .hint.ok{color:var(--ok)}
 .hint.warn{color:var(--warn)}
@@ -61,7 +68,7 @@ textarea{resize:vertical;min-height:60px}
 <body>
 <div class="wrap">
   <h1>公网 IP 守卫</h1>
-  <div class="sub">定时比对路由器 WAN 地址与真实出口 IP，非公网时自动重拨</div>
+  <div class="sub">定时比对路由器 WAN 地址与真实出口 IP，非公网时自动重启路由器</div>
 
   <div class="grid">
     <div class="card"><div class="k">判定结果</div><div id="v-verdict">—</div></div>
@@ -94,7 +101,7 @@ textarea{resize:vertical;min-height:60px}
       <label>接入方式</label>
       <select id="c-type">
         <option value="zte">中兴原厂固件（巡天 / 天翼网关）</option>
-        <option value="ubus">OpenWrt ubus</option>
+        <option value="ubus">OpenWrt / QWRT</option>
       </select>
       <div class="hint" id="type-hint"></div>
     </div>
@@ -106,53 +113,60 @@ textarea{resize:vertical;min-height:60px}
       </div>
       <div class="hint" id="probe-hint">填好地址后自动识别固件类型</div>
     </div>
+    <div><label>HTTP 端口</label><input id="c-hport" type="number" min="1" max="65535" placeholder="80"></div>
     <div><label>用户名</label><input id="c-user" placeholder="admin"></div>
-    <div><label>密码</label><input id="c-pass" type="password" placeholder="路由器管理密码（明文）"></div>
-    <div><label>WAN 接口名</label><input id="c-iface" placeholder="wan1"></div>
-    <div><label>HTTP 端口</label><input id="c-hport" placeholder="80"></div>
+    <div><label>密码</label><input id="c-pass" type="password" placeholder="后台登录密码（明文）">
+      <div class="hint">程序自己算摘要，填明文即可</div>
+    </div>
+    <div><label>WAN 接口名</label><input id="c-iface" placeholder="wan1">
+      <div class="hint">中兴填 wan1，OpenWrt 填 wan（旁路由常是 wwan）</div>
+    </div>
   </div>
 
-  <h2>重拨策略</h2>
+  <h2>检测</h2>
+  <div class="fields">
+    <div><label>检测周期（秒）</label><input id="c-interval" type="number" min="60" step="30" placeholder="300">
+      <div class="hint">最短 60 秒，默认 300 秒</div>
+    </div>
+  </div>
+
+  <h2>自动重启</h2>
   <div class="fields">
     <div>
-      <label>自动重拨</label>
-      <select id="r-enabled"><option value="1">开启</option><option value="0">关闭</option></select>
+      <label>开关</label>
+      <label class="chk" id="w-enabled"><input type="checkbox" id="r-enabled"><span>判定异常时自动重启路由器</span></label>
+      <div class="hint">每次重启会让全家断网 1~2 分钟，闸门别设太松</div>
     </div>
-    <div>
-      <label>触发条件</label>
-      <select id="r-triggers" multiple size="4">
-        <option value="cgnat">运营商大内网</option>
-        <option value="multi_nat">多层 NAT</option>
-        <option value="down">拨号未上线</option>
-        <option value="no_ipv4">无 IPv4</option>
-      </select>
-      <div class="hint">按住 Ctrl / Cmd 多选</div>
+    <div style="grid-column:1/-1">
+      <label>触发判定（勾中的判定出现时才自动重启）</label>
+      <div class="row" id="r-triggers">
+        <label class="chk"><input type="checkbox" value="cgnat"><span>运营商大内网</span></label>
+        <label class="chk"><input type="checkbox" value="multi_nat"><span>多层 NAT</span></label>
+        <label class="chk"><input type="checkbox" value="down"><span>拨号未上线</span></label>
+        <label class="chk"><input type="checkbox" value="no_ipv4"><span>无 IPv4</span></label>
+      </div>
+      <div class="hint">多层 NAT 是光猫在拨号、本机只是二级，重启也没有用，得改桥接</div>
     </div>
-    <div><label>最小间隔（秒）</label><input id="r-gap" placeholder="1800"></div>
-    <div><label>每日上限（次）</label><input id="r-max" placeholder="6"></div>
-    <div><label>重连后等待（秒）</label><input id="r-wait" placeholder="25"></div>
-    <div><label>连续失败熔断（次）</label><input id="r-fail" placeholder="3"></div>
-    <div><label>限定时间段</label>
-      <select id="r-quiet"><option value="0">全天允许</option><option value="1">仅在指定时段</option></select>
+    <div><label>最小间隔（秒）</label><input id="r-gap" type="number" min="600" step="300" placeholder="3600">
+      <div class="hint">两次自动重启之间的硬间隔，默认 1 小时</div>
     </div>
-    <div><label>时段范围</label>
-      <div class="row"><input id="r-qs" placeholder="02:00" style="max-width:110px">
-      <span style="color:#5d6b7b">→</span><input id="r-qe" placeholder="06:00" style="max-width:110px"></div>
+    <div><label>每日上限（次）</label><input id="r-max" type="number" min="1" max="24" placeholder="6"></div>
+    <div><label>连续失败熔断（次）</label><input id="r-fail" type="number" min="1" max="10" placeholder="3">
+      <div class="hint">重启后仍拿不到公网累计到这个次数就停手并告警，需人工解除</div>
     </div>
-    <div><label>检测周期（秒）</label><input id="c-interval" placeholder="300"></div>
   </div>
 
   <h2>告警推送</h2>
   <div class="fields">
     <div><label>通用 Webhook</label><input id="n-webhook" placeholder="https://..."></div>
     <div><label>企业微信机器人</label><input id="n-wecom" placeholder="https://qyapi.weixin.qq.com/..."></div>
-    <div>
+    <div style="grid-column:1/-1">
       <label>推送事件</label>
-      <select id="n-on" multiple size="3">
-        <option value="redial_ok">重拨成功</option>
-        <option value="redial_fail">重拨未拿到公网</option>
-        <option value="circuit_break">触发熔断</option>
-      </select>
+      <div class="row" id="n-on">
+        <label class="chk"><input type="checkbox" value="restart_ok"><span>重启后拿到公网</span></label>
+        <label class="chk"><input type="checkbox" value="restart_fail"><span>重启后仍未拿到公网</span></label>
+        <label class="chk"><input type="checkbox" value="circuit_break"><span>触发熔断</span></label>
+      </div>
     </div>
   </div>
 
@@ -171,8 +185,8 @@ const VT = {
   no_ipv4:['无 IPv4','b-warn'], down:['拨号未上线','b-bad'], error:['检测失败','b-bad']
 };
 const HINTS = {
-  zte:'中兴原厂固件：网页登录后调 PPPONRECONNECT 重新拨号。用户名一般 admin，WAN 实例填 wan1。',
-  ubus:'走 uhttpd 的 /ubus JSON-RPC。OpenWrt / QWRT 刷机固件用这个。',
+  zte:'中兴原厂固件：网页登录后读 WAN 状态，重启走 vue_derestart_data。用户名一般 admin，WAN 实例填 wan1。',
+  ubus:'OpenWrt / QWRT：走 uhttpd 的 /ubus JSON-RPC，重启是 system.reboot，账号要 root。',
 };
 
 let cfg = null, timer = null;
@@ -214,12 +228,12 @@ function renderStatus(s){
   $('v-egress').textContent = last.egress4 || '—';
   $('v-wan6').textContent = last.wan6 || '—';
   $('v-time').textContent = fmtTime(last.ts);
-  $('quota').textContent = `今日已重拨 ${s.day_count}/${s.max_per_day} 次`;
+  $('quota').textContent = `今日已重启 ${s.day_count}/${s.max_per_day} 次`;
   $('btn-reset').classList.toggle('hidden', !s.broken);
 
   const rows = (s.history||[]).slice().reverse().map(h => {
     const [t, c] = VT[h.verdict] || [h.verdict, 'b-idle'];
-    const act = h.redialed ? '已重拨' : (h.error ? String(h.error).slice(0,26) : '—');
+    const act = h.restarted ? '已重启' : (h.error ? String(h.error).slice(0,26) : '—');
     return `<tr><td>${fmtTime(h.ts)}</td><td class="ip">${h.wan4||'—'}</td>`
       + `<td class="ip">${h.egress4||'—'}</td>`
       + `<td><span class="badge ${c}">${t}</span></td><td>${act}</td></tr>`;
@@ -231,17 +245,15 @@ async function refresh(){
   try { renderStatus(await api('/api/status')); } catch(e){ /* 静默 */ }
 }
 
-// 键必须是页面上真实的元素 id（c- 前缀），写错会导致该字段既不回填也不提交
+// 只保留代码里真正生效的配置项；历史条数、重启后等待时长等在服务端是常量，不再做成开关。
 const P = {
   'c-type':'adapter.type', 'c-host':'adapter.host', 'c-user':'adapter.username',
-  'c-pass':'adapter.password', 'c-iface':'adapter.iface',
-  'c-hport':'adapter.http_port',
+  'c-pass':'adapter.password', 'c-iface':'adapter.iface', 'c-hport':'adapter.http_port',
   'c-interval':'interval_sec',
-  'r-enabled':'redial.enabled', 'r-triggers':'redial.triggers', 'r-gap':'redial.min_gap_sec',
-  'r-max':'redial.max_per_day', 'r-wait':'redial.wait_after_up_sec', 'r-fail':'redial.fail_limit',
-  'r-quiet':'redial.use_quiet_hours', 'r-qs':'redial.quiet_start', 'r-qe':'redial.quiet_end',
-  'n-webhook':'notify.webhook', 'n-wecom':'notify.wecom', 'n-on':'notify.on'
+  'r-gap':'restart.min_gap_sec', 'r-max':'restart.max_per_day', 'r-fail':'restart.fail_limit',
+  'n-webhook':'notify.webhook', 'n-wecom':'notify.wecom'
 };
+const NUMS = ['c-hport','c-interval','r-gap','r-max','r-fail'];
 
 function get(obj, path){
   return path.split('.').reduce((o,k)=> (o==null?o:o[k]), obj);
@@ -253,31 +265,44 @@ function set(obj, path, val){
   cur[ks[ks.length-1]] = val;
 }
 
+// 勾选组通用读写：容器里每个 input 的 value 就是配置数组里的一项
+function boxes(id){ return [...$(id).querySelectorAll('input')]; }
+function fillBoxes(id, list){
+  const want = list || [];
+  boxes(id).forEach(i => {
+    i.checked = want.includes(i.value);
+    i.closest('.chk').classList.toggle('on', i.checked);
+  });
+}
+function readBoxes(id){
+  return boxes(id).filter(i => i.checked).map(i => i.value);
+}
+
 function fillForm(c){
-  const bools = {'r-enabled':'redial.enabled','r-quiet':'redial.use_quiet_hours'};
   Object.entries(P).forEach(([id, path]) => {
     const el = $(id); if (!el) { console.warn('[公网IP守卫] 找不到字段', id); return; }
     const v = get(c, path);
-    if (bools[id]) el.value = v ? '1' : '0';
-    else if (el.multiple) [...el.options].forEach(o => o.selected = (v||[]).includes(o.value));
-    else el.value = v == null ? '' : v;
+    el.value = v == null ? '' : v;
   });
-  $('type-hint').textContent = HINTS[c.adapter.type] || '';
+  const enabled = $('r-enabled');
+  enabled.checked = !!get(c, 'restart.enabled');
+  $('w-enabled').classList.toggle('on', enabled.checked);
+  fillBoxes('r-triggers', get(c, 'restart.triggers'));
+  fillBoxes('n-on', get(c, 'notify.on'));
+  $('type-hint').textContent = HINTS[get(c, 'adapter.type')] || '';
 }
 
 function readForm(){
   const out = JSON.parse(JSON.stringify(cfg));
-  const bools = {'r-enabled':'redial.enabled','r-quiet':'redial.use_quiet_hours'};
-  const nums = ['c-hport','c-interval','r-gap','r-max','r-wait','r-fail'];
   Object.entries(P).forEach(([id, path]) => {
     const el = $(id); if (!el) { console.warn('[公网IP守卫] 找不到字段', id); return; }
-    let v;
-    if (bools[id]) v = el.value === '1';
-    else if (el.multiple) v = [...el.options].filter(o=>o.selected).map(o=>o.value);
-    else v = el.value.trim();
-    if (nums.includes(id)) v = v === '' ? get(cfg, path) : Number(v);
+    let v = el.value.trim();
+    if (NUMS.includes(id)) v = v === '' ? get(cfg, path) : Number(v);
     set(out, path, v);
   });
+  set(out, 'restart.enabled', $('r-enabled').checked);
+  set(out, 'restart.triggers', readBoxes('r-triggers'));
+  set(out, 'notify.on', readBoxes('n-on'));
   return out;
 }
 
@@ -312,41 +337,45 @@ $('btn-test').onclick = async e => {
   finally { e.target.disabled = false; }
 };
 
-// 重启后设备要 1~2 分钟才回来，期间后端连路由器必然报错，属于正常现象，
-// 所以这里持续复检，直到真的读到一次正常结果为止。
-async function waitRecover(){
-  for (let i = 0; i < 60; i++){
+// 重启后设备要 1~2 分钟才回来，期间后端连路由器必然报错。
+// 后端拿到结果后会写进 history 并释放 busy，所以这里只轮询 /api/status，
+// 不再自己发 /api/check —— 两边同时登录会互相抢占会话，反而更容易判失败。
+async function waitRecover(since){
+  for (let i = 0; i < 90; i++){
     await new Promise(r => setTimeout(r, 5000));
-    try {
-      const rec = await api('/api/check', {method:'POST'});
-      renderStatus(await api('/api/status'));
-      if (rec.verdict && rec.verdict !== 'error'){
-        const t = (VT[rec.verdict] || [rec.verdict])[0];
-        toast(`设备已恢复｜${t}｜WAN ${rec.wan4 || '无'}`);
+    try{
+      const st = await api('/api/status');
+      renderStatus(st);
+      const h = (st.history || []).find(x => x.restarted && x.ts >= since);
+      if (h && !st.busy){
+        const t = (VT[h.verdict] || [h.verdict])[0];
+        if (h.verdict === 'public') toast(`设备已恢复｜${t}｜WAN ${h.wan4 || '无'}`);
+        else toast(`设备已回来，但判定为「${t}」${h.error ? '：' + h.error : ''}`, true);
         return;
       }
-    } catch(e){ /* 设备还没起来，继续等 */ }
+    } catch(e){ /* 期间可能正好断网，继续等 */ }
   }
-  toast('5 分钟内未确认恢复，稍后手动刷新页面', true);
+  toast('7 分钟内未确认恢复，稍后刷新页面查看', true);
 }
 
 $('btn-restart').onclick = async e => {
   const btn = e.target;
   if (!confirm('重启路由器（不是重拨）？\n设备会完全重启，LAN 和 Wi-Fi 一起断，约 1~2 分钟恢复。')) return;
   btn.disabled = true;
-  $('#btn-check').disabled = true;
-  toast('已下发重启，正在确认设备是否掉线…');
+  $('btn-check').disabled = true;
+  const since = Math.floor(Date.now() / 1000) - 5;
   try {
     const r = await api('/api/restart', {method:'POST'});
     if (!r.ok){ toast('重启失败：' + r.error, true); return; }
     toast(r.msg || '重启指令已受理');
-    await waitRecover();
+    await refresh();
+    await waitRecover(since);
   } catch(err){
     // 这里必须把原因显示出来：以前点完没反应，就是因为异常被吞掉了
     toast('重启请求失败：' + err.message, true);
   } finally {
     btn.disabled = false;
-    $('#btn-check').disabled = false;
+    $('btn-check').disabled = false;
     await refresh();
   }
 };
@@ -371,6 +400,12 @@ $('btn-save').onclick = async e => {
 $('c-type').onchange = () => {
   $('type-hint').textContent = HINTS[$('c-type').value] || '';
 };
+
+// 勾选框选中时给外壳加高亮
+document.addEventListener('change', e => {
+  const box = e.target.closest('.chk input');
+  if (box) box.closest('.chk').classList.toggle('on', box.checked);
+});
 
 // ---- 固件自动识别 ---------------------------------------------------------
 let probeSeq = 0, probedHost = '';
