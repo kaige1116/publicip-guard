@@ -147,14 +147,25 @@ class UbusAdapter:
 
 
 def _zte_block(text: str, tag: str) -> str | None:
-    """截出 <tag>...</tag> 的第一段内容，中兴的 XML 是嵌套的，正则够了。"""
-    m = re.search(rf"<{tag}>(.*?)</{tag}>", text, re.S)
+    """截出 <tag>...</tag> 的第一段内容。
+
+    真机的标签常带属性（如 ``<OBJ_ETHWANCPPP_ID InstID="1">``），
+    所以必须允许 \b[^>]*，写死成无属性形式会整段匹配不到、WAN 被误判成"空"。
+    """
+    m = re.search(rf"<{tag}\b[^>]*>(.*?)</{tag}>", text, re.S)
     return m.group(1) if m else None
 
 
 def _zte_val(block: str, field: str) -> str:
-    m = re.search(rf"<{field}>(.*?)</{field}>", block, re.S)
-    return (m.group(1).strip() if m else "")
+    """取 <field>值</field>，允许标签带属性、值两侧有空白。"""
+    m = re.search(rf"<{field}\b[^>]*>\s*([^<]*?)\s*</{field}>", block, re.S)
+    return m.group(1).strip() if m else ""
+
+
+def _zte_any_ipv4(text: str) -> str | None:
+    """兜底：整篇里找第一个 <IPAddress>。"""
+    m = re.search(r"<IPAddress\b[^>]*>\s*(\d{1,3}(?:\.\d{1,3}){3})\s*</IPAddress>", text, re.S)
+    return m.group(1) if m else None
 
 
 class ZteAdapter:
@@ -338,9 +349,18 @@ class ZteAdapter:
                 block, inst = found, tag
                 break
         if not block:
+            # 兜底：整篇里直接找 IPAddress，避免标签带属性/结构变化时把「空」当成没拨号
+            fallback_ip = _zte_any_ipv4(text)
+            if fallback_ip:
+                return {
+                    "up": True,
+                    "wan4": fallback_ip,
+                    "wan6": None,
+                    "raw": {"instance": "fallback", "conn_status": "", "ip": fallback_ip},
+                }
             raise AdapterError(
-                "路由器没有返回 WAN 接口信息：可能工作在桥接模式（此时拨号在光猫上），"
-                "或者上网方式未配置"
+                "路由器没有返回 WAN 接口信息：可能工作在桥接模式（此时拨号在光猫上）、"
+                "上网方式未配置，或固件改版换了标签名"
             )
         wan4 = _zte_val(block, "IPAddress") or None
         conn = _zte_val(block, "ConnStatus")
