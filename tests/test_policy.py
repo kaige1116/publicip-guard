@@ -1,0 +1,223 @@
+"""闸门与配置迁移的单元测试（不发网络请求）。
+
+跑法：  python3 tests/test_policy.py
+覆盖 2026-12-12 自动策略从「PPPoE 重拨」改成「重启设备」带来的两处风险：
+  1. 旧 config.json 里的 redial 段、redial_ok/redial_fail 事件不能静默失效
+  2. 重启断网 1~2 分钟，闸门（间隔 / 每日上限 / 熔断 / 触发判定）必须照旧拦住
+"""
+
+import os
+import sys
+import tempfile
+import time
+
+os.environ["DATA_DIR"] = tempfile.mkdtemp()
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
+import main  # noqa: E402
+
+PASS, FAIL = [], []
+
+
+def ok(name):
+    PASS.append(name)
+    print(f"  PASS  {name}")
+
+
+def bad(name, why):
+    FAIL.append(name)
+    print(f"  FAIL  {name}: {why}")
+
+
+def check(name, cond, why=""):
+    ok(name) if cond else bad(name, why)
+
+
+print("=== 1. 旧配置迁移 ===")
+old = {
+    "interval_sec": 120,
+    "adapter": {"type": "zte", "host": "192.168.5.1", "password": "x"},
+    "redial": {
+        "enabled": False,
+        "triggers": ["cgnat"],
+        "min_gap_sec": 1800,
+        "max_per_day": 3,
+        "fail_limit": 5,
+        "wait_after_up_sec": 25,
+        "use_quiet_hours": True,
+        "quiet_start": "02:00",
+        "quiet_end": "06:00",
+    },
+    "notify": {"on": ["redial_ok", "circuit_break"]},
+    "retention": 5,
+}
+mig = main._migrate(dict(old))
+check("redial 段搬成 restart", "restart" in mig and "redial" not in mig, str(mig.keys()))
+check("开关与闸门数值全部保留",
+      mig["restart"] == {"enabled": False, "triggers": ["cgnat"], "min_gap_sec": 1800,
+                         "max_per_day": 3, "fail_limit": 5},
+      str(mig.get("restart")))
+check("死配置已清掉",
+      "retention" not in mig and "use_quiet_hours" not in mig["restart"]
+      and "wait_after_up_sec" not in mig["restart"])
+check("事件名改成 restart_ok",
+      mig["notify"]["on"] == ["restart_ok", "circuit_break"], str(mig["notify"]["on"]))
+
+# 落盘 → 重新读，确认迁移后还能被 load_cfg 认出来
+main.CFG_PATH.parent.mkdir(parents=True, exist_ok=True)
+import json  # noqa: E402
+
+main.CFG_PATH.write_text(json.dumps(old), "utf-8")
+cfg = main.load_cfg()
+check("load_cfg 读旧文件也能拿到 restart 段", cfg["restart"]["min_gap_sec"] == 1800,
+      str(cfg.get("restart")))
+check("默认值补全新字段", cfg["restart"]["enabled"] is False)
+main.CFG_PATH.unlink()
+
+print("=== 2. 自动重启闸门 ===")
+base = {
+    "restart": {
+        "enabled": True,
+        "triggers": ["cgnat", "down"],
+        "min_gap_sec": 3600,
+        "max_per_day": 2,
+        "fail_limit": 3,
+    }
+}
+
+main.state.broken = False
+main.state.last_action_ts = 0.0
+main.state.day = ""
+main.state.day_count = 0
+
+check("判定命中且无限制时放行", main.restart_guard(base, "cgnat") is None,
+      str(main.restart_guard(base, "cgnat")))
+
+r = main.restart_guard(base, "multi_nat")
+check("判定不在触发列表内则拒绝", r is not None and "不在触发列表" in r, str(r))
+
+r = main.restart_guard({**base, "restart": {**base["restart"], "enabled": False}}, "cgnat")
+check("总开关关闭则拒绝", r is not None and "已关闭" in r, str(r))
+
+main.state.broken = True
+r = main.restart_guard(base, "cgnat")
+check("熔断中则拒绝", r is not None and "熔断" in r, str(r))
+main.state.broken = False
+
+main.state.last_action_ts = time.time() - 60
+r = main.restart_guard(base, "cgnat")
+check("距上次重启不足间隔则拒绝", r is not None and "最小间隔" in r, str(r))
+main.state.last_action_ts = time.time() - 7200
+
+main.state.day = time.strftime("%Y-%m-%d")
+main.state.day_count = 2
+r = main.restart_guard(base, "cgnat")
+check("当日次数用尽则拒绝", r is not None and "上限" in r, str(r))
+
+main.state.day_count = 0
+check("跨天后重新放行", main.restart_guard(base, "cgnat") is None)
+
+print("=== 3. do_restart 端到端（假适配器 + 假检测）===")
+import asyncio  # noqa: E402
+
+main.RECOVER_INTERVAL_SEC = 0.01   # 真跑 10 秒，测试里压到 10 毫秒
+main.RECOVER_TIMEOUT_SEC = 0.05
+EVENTS = []
+
+
+class FakeAdapter:
+    def __init__(self, boom=False):
+        self.boom = boom
+
+    async def restart(self):
+        if self.boom:
+            raise main.AdapterError("固件拒绝重启")
+        return "设备正在重启"
+
+
+async def _notify(cfg, event, record):
+    EVENTS.append(event)
+
+
+main.notify = _notify
+cfg2 = json.loads(json.dumps(main.DEFAULT_CFG))
+
+
+def reset():
+    main.state.broken = False
+    main.state.fail_streak = 0
+    main.state.last_action_ts = 0.0
+    main.state.day = ""
+    main.state.day_count = 0
+    main.state.history.clear()
+    EVENTS.clear()
+
+
+# 3a 重启后恢复成公网 -> 成功、计数 +1、事件 restart_ok
+reset()
+main.get_adapter = lambda ad: FakeAdapter()
+
+
+async def check_ok(cfg):
+    return {"ts": int(time.time()), "verdict": "public", "wan4": "171.36.228.154"}
+
+
+main.run_check = check_ok
+res = asyncio.run(main.do_restart(cfg2))
+check("重启后拿到公网判成功", res["ok"] is True, str(res))
+check("成功推送 restart_ok", EVENTS == ["restart_ok"], str(EVENTS))
+check("配额记数 +1", main.state.day_count == 1, str(main.state.day_count))
+check("历史记录标了已重启", main.state.history[-1].get("restarted") is True,
+      str(main.state.history[-1]))
+
+
+# 3b 重启后仍是内网 -> 失败计数、事件 restart_fail
+reset()
+
+
+async def check_cgnat(cfg):
+    return {"ts": int(time.time()), "verdict": "cgnat", "wan4": "100.64.3.2"}
+
+
+main.run_check = check_cgnat
+res = asyncio.run(main.do_restart(cfg2))
+check("重启后仍是内网判失败", res["ok"] is False, str(res))
+check("失败计数 +1", main.state.fail_streak == 1, str(main.state.fail_streak))
+check("失败推送 restart_fail", EVENTS == ["restart_fail"], str(EVENTS))
+
+
+# 3c 连续失败到阈值 -> 熔断
+main.state.fail_streak = 2
+EVENTS.clear()
+asyncio.run(main.do_restart(cfg2))
+check("连续失败达到阈值则熔断", main.state.broken is True, str(main.state.broken))
+check("熔断推送 circuit_break", EVENTS == ["circuit_break"], str(EVENTS))
+
+
+# 3d 重启指令本身失败 -> 报错也要计数
+reset()
+main.get_adapter = lambda ad: FakeAdapter(boom=True)
+res = asyncio.run(main.do_restart(cfg2))
+check("下发失败返回 ok=False", res["ok"] is False, str(res))
+check("下发失败也计入失败数", main.state.fail_streak == 1, str(main.state.fail_streak))
+check("下发失败不白跑一轮等待", res["record"]["verdict"] == "error", str(res["record"]))
+
+
+# 3e 设备一直不回来 -> 超时写一条 error 记录，不静默
+reset()
+main.get_adapter = lambda ad: FakeAdapter()
+
+
+async def check_dead(cfg):
+    return {"ts": int(time.time()), "verdict": "error", "error": "连不上"}
+
+
+main.run_check = check_dead
+res = asyncio.run(main.do_restart(cfg2))
+rec = res["record"]
+check("恢复超时留下 error 记录", rec["verdict"] == "error" and "没有恢复响应" in rec["error"],
+      str(rec))
+
+print()
+print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
+sys.exit(0 if not FAIL else 1)

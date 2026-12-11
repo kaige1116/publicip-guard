@@ -1,4 +1,4 @@
-"""公网IP守卫 —— 检测主路由 WAN 是否为公网 IPv4，不是则自动重拨。
+"""公网IP守卫 —— 检测主路由 WAN 是否为公网 IPv4，不是则自动重启路由器。
 
 单一容器：内置调度器 + REST API + 配置页面。
 """
@@ -45,6 +45,12 @@ INDEX = pathlib.Path(__file__).parent / "static" / "index.html"
 WEB_USER = os.getenv("WEB_USER", "admin")
 WEB_PASS = os.getenv("WEB_PASS", "admin")
 
+# 历史固定保留条数。原来做成配置项（retention）但代码里处处写死 5，等于死配置，删掉。
+HISTORY_KEEP = 5
+# 重启后等设备回来：每 10 秒探一次，最多等 240 秒（实测这台巡天 1~2 分钟起得来）。
+RECOVER_INTERVAL_SEC = 10
+RECOVER_TIMEOUT_SEC = 240
+
 DEFAULT_CFG: dict[str, Any] = {
     "interval_sec": 300,
     "probe_urls": [
@@ -64,24 +70,20 @@ DEFAULT_CFG: dict[str, Any] = {
         "iface": "wan1",
         "http_port": 80,
     },
-    "redial": {
+    # 自动动作现在是「重启设备」而不是 PPPoE 重拨：断网 1~2 分钟，
+    # 所以最小间隔从 1800 提到 3600，避免一天被反复重启。
+    "restart": {
         "enabled": True,
         "triggers": ["cgnat", "multi_nat"],
-        "min_gap_sec": 1800,
+        "min_gap_sec": 3600,
         "max_per_day": 6,
-        "wait_after_up_sec": 25,
         "fail_limit": 3,
-        "use_quiet_hours": False,
-        "quiet_start": "02:00",
-        "quiet_end": "06:00",
     },
     "notify": {
         "webhook": "",
         "wecom": "",
-        "on": ["redial_ok", "redial_fail", "circuit_break"],
+        "on": ["restart_ok", "restart_fail", "circuit_break"],
     },
-    # 历史只留最近 5 条，够看最近情况又不至于让页面和 history.json 越滚越大
-    "retention": 5,
 }
 
 VERDICT_TEXT = {
@@ -109,13 +111,41 @@ def deep_merge(base: dict, over: dict | None) -> dict:
     return out
 
 
+def _migrate(raw: dict) -> dict:
+    """旧配置升上来时做一次字段搬迁，否则用户原来的设置会静默失效。
+
+    需要处理的三个历史包袱：
+    1. 自动动作从「PPPoE 重拨」改成「重启设备」，段名 redial -> restart
+    2. 推送事件 redial_ok / redial_fail -> restart_ok / restart_fail
+    3. retention / use_quiet_hours / wait_after_up_sec 这些删掉的死配置，清掉
+    """
+    old = raw.pop("redial", None)
+    if isinstance(old, dict) and "restart" not in raw:
+        keys = ("enabled", "triggers", "min_gap_sec", "max_per_day", "fail_limit")
+        raw["restart"] = {k: old[k] for k in keys if k in old}
+    notify = raw.get("notify")
+    if isinstance(notify, dict) and isinstance(notify.get("on"), list):
+        rename = {"redial_ok": "restart_ok", "redial_fail": "restart_fail"}
+        notify["on"] = [rename.get(e, e) for e in notify["on"]]
+    for dead in ("retention", "use_quiet_hours", "quiet_start", "quiet_end", "wait_after_up_sec"):
+        raw.pop(dead, None)
+        if isinstance(raw.get("restart"), dict):
+            raw["restart"].pop(dead, None)
+    return raw
+
+
 def load_cfg() -> dict:
+    # 必须先迁移用户存的那份、再用默认值补缺。反过来做的话，
+    # deep_merge 会先把 restart 段填满默认值，_migrate 就认不出「这是老配置」了。
+    stored: dict = {}
     if CFG_PATH.exists():
         try:
-            return deep_merge(DEFAULT_CFG, json.loads(CFG_PATH.read_text("utf-8")))
+            stored = json.loads(CFG_PATH.read_text("utf-8"))
         except (ValueError, OSError):
-            pass
-    return deep_merge(DEFAULT_CFG, {})
+            stored = {}
+    if not isinstance(stored, dict):
+        stored = {}
+    return deep_merge(DEFAULT_CFG, _migrate(stored))
 
 
 def save_cfg(cfg: dict) -> None:
@@ -127,7 +157,7 @@ class State:
     def __init__(self) -> None:
         self.last: dict | None = None
         self.history: list[dict] = []
-        self.last_redial_ts: float = 0.0
+        self.last_action_ts: float = 0.0
         self.day: str = ""
         self.day_count: int = 0
         self.fail_streak: int = 0
@@ -139,7 +169,7 @@ class State:
         if STATE_PATH.exists():
             try:
                 data = json.loads(STATE_PATH.read_text("utf-8"))
-                self.last_redial_ts = data.get("last_redial_ts", 0.0)
+                self.last_action_ts = data.get("last_action_ts", data.get("last_redial_ts", 0.0))
                 self.day = data.get("day", "")
                 self.day_count = data.get("day_count", 0)
                 self.fail_streak = data.get("fail_streak", 0)
@@ -148,7 +178,7 @@ class State:
                 pass
         if HIST_PATH.exists():
             try:
-                self.history = json.loads(HIST_PATH.read_text("utf-8"))[-5:]
+                self.history = json.loads(HIST_PATH.read_text("utf-8"))[-HISTORY_KEEP:]
                 self.last = self.history[-1] if self.history else None
             except (ValueError, OSError):
                 self.history = []
@@ -158,7 +188,7 @@ class State:
         STATE_PATH.write_text(
             json.dumps(
                 {
-                    "last_redial_ts": self.last_redial_ts,
+                    "last_action_ts": self.last_action_ts,
                     "day": self.day,
                     "day_count": self.day_count,
                     "fail_streak": self.fail_streak,
@@ -169,7 +199,7 @@ class State:
             "utf-8",
         )
 
-    def push(self, record: dict, retention: int = 5) -> None:
+    def push(self, record: dict, retention: int = HISTORY_KEEP) -> None:
         self.history.append(record)
         self.history = self.history[-retention:]
         self.last = record
@@ -326,100 +356,111 @@ async def notify(cfg: dict, event: str, record: dict) -> None:
 
 
 # ----------------------------------------------------------------------------
-# 重拨调度
+# 自动重启调度
 # ----------------------------------------------------------------------------
 
 
-def in_quiet_window(start: str, end: str, now: datetime | None = None) -> bool:
-    now = now or datetime.now()
-    try:
-        sh, sm = (int(x) for x in start.split(":"))
-        eh, em = (int(x) for x in end.split(":"))
-    except (ValueError, AttributeError):
-        return True
-    cur = now.hour * 60 + now.minute
-    lo, hi = sh * 60 + sm, eh * 60 + em
-    if lo <= hi:
-        return lo <= cur < hi
-    return cur >= lo or cur < hi
-
-
-def redial_guard(cfg: dict, verdict: str) -> str | None:
-    """返回 None 表示允许重拨，否则返回拒绝原因。"""
-    rd = cfg["redial"]
+def restart_guard(cfg: dict, verdict: str) -> str | None:
+    """返回 None 表示允许自动重启，否则返回拒绝原因。"""
+    rd = cfg["restart"]
     if not rd.get("enabled"):
-        return "自动重拨已关闭"
+        return "自动重启已关闭"
     if state.broken:
         return "熔断中，需手动恢复"
     if verdict not in (rd.get("triggers") or []):
         return f"当前判定 {verdict} 不在触发列表内"
 
     now = time.time()
-    gap = max(60, int(rd.get("min_gap_sec", 1800)))
-    if now - state.last_redial_ts < gap:
-        left = int(gap - (now - state.last_redial_ts))
-        return f"距上次重拨不足最小间隔，还需 {left}s"
+    gap = max(600, int(rd.get("min_gap_sec", 3600)))
+    if now - state.last_action_ts < gap:
+        left = int(gap - (now - state.last_action_ts))
+        return f"距上次重启不足最小间隔，还需 {left}s"
 
     today = time.strftime("%Y-%m-%d")
     if state.day != today:
         state.day, state.day_count = today, 0
     if state.day_count >= int(rd.get("max_per_day", 6)):
-        return f"今日重拨已达上限 {rd.get('max_per_day')} 次"
-
-    if rd.get("use_quiet_hours") and not in_quiet_window(
-        rd.get("quiet_start", "02:00"), rd.get("quiet_end", "06:00")
-    ):
-        return "当前不在允许重拨的时间段内"
+        return f"今日重启已达上限 {rd.get('max_per_day')} 次"
     return None
 
 
-async def do_redial(cfg: dict) -> dict:
-    """执行一次完整重拨：断线 -> 重连 -> 等待 -> 复检。"""
+async def wait_device_back(cfg: dict) -> dict | None:
+    """重启后盯设备回来：每 10 秒读一次 WAN，读到正常结果就返回该次检测记录。"""
+    deadline = time.monotonic() + RECOVER_TIMEOUT_SEC
+    while time.monotonic() < deadline:
+        await asyncio.sleep(RECOVER_INTERVAL_SEC)
+        record = await run_check(cfg)  # 设备没起来时这里会返回 verdict=error
+        if record.get("verdict") != "error":
+            return record
+    return None
+
+
+async def _issue_restart(cfg: dict, count: bool) -> tuple[int, str]:
+    """只负责下发重启并把配额记上，不等设备回来。"""
     adapter = get_adapter(cfg["adapter"])
     started = int(time.time())
-    state.last_redial_ts = time.time()
-    today = time.strftime("%Y-%m-%d")
-    if state.day != today:
-        state.day, state.day_count = today, 0
-    state.day_count += 1
+    msg = await adapter.restart()  # 失败抛 AdapterError，由调用方处理
+    if count:
+        state.last_action_ts = time.time()
+        today = time.strftime("%Y-%m-%d")
+        if state.day != today:
+            state.day, state.day_count = today, 0
+        state.day_count += 1
     state.save()
+    return started, msg
 
-    try:
-        await adapter.redial()
-    except AdapterError as exc:
-        record = {"ts": int(time.time()), "verdict": "error", "error": f"重拨失败：{exc}"}
-        state.fail_streak += 1
-        # 重拨指令本身就执行不了时也必须计数，否则配置写错会一直重试到天亮
-        if state.fail_streak >= int(cfg["redial"].get("fail_limit", 3)):
-            state.broken = True
-            await notify(cfg, "circuit_break", record)
-        else:
-            await notify(cfg, "redial_fail", record)
-        state.save()
-        return {"ok": False, "error": str(exc), "record": record}
 
-    await asyncio.sleep(int(cfg["redial"].get("wait_after_up_sec", 25)))
-    record = await run_check(cfg)
-    record["redialed"] = True
-    record["redial_at"] = started
+async def _finish_restart(cfg: dict, started: int, msg: str) -> dict:
+    """等设备回来 → 复检 → 通知 → 落历史。断网期间网页这边照旧能刷新。"""
+    limit = int(cfg["restart"].get("fail_limit", 3))
+    record = await wait_device_back(cfg)
+    if record is None:
+        record = {
+            "ts": int(time.time()),
+            "verdict": "error",
+            "error": f"重启后 {RECOVER_TIMEOUT_SEC} 秒内设备没有恢复响应",
+        }
+    record["restarted"] = True
+    record["restart_at"] = started
+    record["restart_msg"] = msg
 
     if record["verdict"] == "public":
         state.fail_streak = 0
         state.broken = False
-        await notify(cfg, "redial_ok", record)
+        await notify(cfg, "restart_ok", record)
         ok = True
     else:
         state.fail_streak += 1
-        if state.fail_streak >= int(cfg["redial"].get("fail_limit", 3)):
+        if state.fail_streak >= limit:
             state.broken = True
             await notify(cfg, "circuit_break", record)
         else:
-            await notify(cfg, "redial_fail", record)
-        ok = record["verdict"] == "public"
+            await notify(cfg, "restart_fail", record)
+        ok = False
 
     state.save()
-    state.push(record, 5)  # 固定只留最近 5 条，忽略旧配置里的 retention
+    state.push(record)
     return {"ok": ok, "record": record, "fail_streak": state.fail_streak, "broken": state.broken}
+
+
+async def do_restart(cfg: dict, count: bool = True) -> dict:
+    """自动策略用：下发 + 等恢复走完整一轮（调度器本来就是后台跑，不怕慢）。"""
+    limit = int(cfg["restart"].get("fail_limit", 3))
+    try:
+        started, msg = await _issue_restart(cfg, count)
+    except AdapterError as exc:
+        record = {"ts": int(time.time()), "verdict": "error", "error": f"重启失败：{exc}"}
+        state.fail_streak += 1
+        # 指令都发不出去时也必须计数，否则配置写错会一直重试到天亮
+        if state.fail_streak >= limit:
+            state.broken = True
+            await notify(cfg, "circuit_break", record)
+        else:
+            await notify(cfg, "restart_fail", record)
+        state.save()
+        state.push(record)
+        return {"ok": False, "error": str(exc), "record": record}
+    return await _finish_restart(cfg, started, msg)
 
 
 async def scheduler() -> None:
@@ -428,13 +469,14 @@ async def scheduler() -> None:
         try:
             if not state.busy:
                 record = await run_check(cfg)
-                state.push(record, 5)  # 固定只留最近 5 条，忽略旧配置里的 retention
-                if record["verdict"] in (cfg["redial"].get("triggers") or []):
-                    reason = redial_guard(cfg, record["verdict"])
+                state.push(record)
+                if record["verdict"] in (cfg["restart"].get("triggers") or []):
+                    reason = restart_guard(cfg, record["verdict"])
                     if reason is None:
+                        log.info("判定 %s，开始自动重启：%s", record["verdict"], reason or "通过闸门")
                         state.busy = True
                         try:
-                            await do_redial(cfg)
+                            await do_restart(cfg)
                         finally:
                             state.busy = False
         except Exception as exc:  # 调度器不允许被单次异常打死
@@ -488,8 +530,8 @@ async def api_status(_: str = Depends(auth)):
         "busy": state.busy,
         "fail_streak": state.fail_streak,
         "day_count": state.day_count,
-        "max_per_day": cfg["redial"].get("max_per_day"),
-        "last_redial_ts": int(state.last_redial_ts),
+        "max_per_day": cfg["restart"].get("max_per_day"),
+        "last_action_ts": int(state.last_action_ts),
         "interval_sec": cfg.get("interval_sec"),
         "verdict_text": VERDICT_TEXT,
     }
@@ -511,7 +553,7 @@ async def api_set_config(body: dict, _: str = Depends(auth)):
 async def api_check(_: str = Depends(auth)):
     cfg = load_cfg()
     record = await run_check(cfg)
-    state.push(record, 5)  # 固定只留最近 5 条，忽略旧配置里的 retention
+    state.push(record)
     return record
 
 
@@ -549,15 +591,20 @@ async def api_test(_: str = Depends(auth)):
 
 @app.post("/api/redial")
 async def api_redial(_: str = Depends(auth)):
-    # 打一条进容器日志：页面点了没动静时，先看这条有没有出现，
-    # 有 = 后端收到了（问题在重拨逻辑），没有 = 请求根本没到后端（前端/反代/浏览器）。
-    log.info("收到手动重拨请求")
+    """轻量重连：只重建 PPPoE 会话，不重启设备（页面不再暴露，留给脚本调）。"""
+    log.info("收到手动重拨（轻量重连）请求")
     if state.busy:
         raise HTTPException(409, "已有任务在执行")
     cfg = load_cfg()
     state.busy = True
     try:
-        return await do_redial(cfg)
+        adapter = get_adapter(cfg["adapter"])
+        await adapter.redial()
+        record = await run_check(cfg)
+        state.push(record)
+        return {"ok": record.get("verdict") == "public", "record": record}
+    except AdapterError as exc:
+        return {"ok": False, "error": str(exc)}
     finally:
         state.busy = False
 
@@ -573,15 +620,29 @@ async def api_restart(_: str = Depends(auth)):
     log.info("重启目标：%s %s（%s）", ad.get("type"), ad.get("host"), ad.get("iface"))
     state.busy = True
     try:
-        adapter = get_adapter(ad)
-        msg = await adapter.restart()
+        # 手动重启不占每日自动重启配额（count=False）
+        started, msg = await _issue_restart(cfg, count=False)
     except AdapterError as exc:
+        state.busy = False
         log.warning("重启失败：%s", exc)
         return {"ok": False, "error": str(exc)}
+    log.info("重启指令已受理：%s", msg)
+    # 立刻返回，别让浏览器干等 1~2 分钟（反代多半先超时）。
+    # 等设备回来的事交给后台任务，页面靠轮询 /api/status 里 busy 转 false 得知结果。
+    asyncio.create_task(_manual_recover(cfg, started, msg))
+    return {"ok": True, "msg": msg, "busy": True}
+
+
+async def _manual_recover(cfg: dict, started: int, msg: str) -> None:
+    """手动重启的后台收尾。异常必须自己兜住，否则没人看得到。"""
+    try:
+        await _finish_restart(cfg, started, msg)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("手动重启后复检异常：%s", exc)
+        state.push({"ts": int(time.time()), "verdict": "error", "error": f"重启后复检异常：{exc}",
+                    "restarted": True, "restart_at": started})
     finally:
         state.busy = False
-    log.info("重启指令已受理：%s", msg)
-    return {"ok": True, "msg": msg}
 
 
 @app.post("/api/reset-breaker")
