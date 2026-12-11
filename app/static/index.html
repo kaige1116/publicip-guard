@@ -75,7 +75,7 @@ textarea{resize:vertical;min-height:60px}
   <div class="row">
     <button class="primary" id="btn-check">立即检测</button>
     <button id="btn-test">测试连接</button>
-    <button class="danger" id="btn-redial">手动重拨</button>
+    <button class="danger" id="btn-restart">重启路由器</button>
     <button id="btn-reset" class="hidden">解除熔断</button>
     <span class="hint" id="quota" style="margin:0 0 0 6px"></span>
   </div>
@@ -312,16 +312,43 @@ $('btn-test').onclick = async e => {
   finally { e.target.disabled = false; }
 };
 
-$('btn-redial').onclick = async e => {
-  if (!confirm('立即断开并重连 PPPoE？期间会短暂断网。')) return;
-  e.target.disabled = true;
-  toast('重拨中，请等待…');
+// 重启后设备要 1~2 分钟才回来，期间后端连路由器必然报错，属于正常现象，
+// 所以这里持续复检，直到真的读到一次正常结果为止。
+async function waitRecover(){
+  for (let i = 0; i < 60; i++){
+    await new Promise(r => setTimeout(r, 5000));
+    try {
+      const rec = await api('/api/check', {method:'POST'});
+      renderStatus(await api('/api/status'));
+      if (rec.verdict && rec.verdict !== 'error'){
+        const t = (VT[rec.verdict] || [rec.verdict])[0];
+        toast(`设备已恢复｜${t}｜WAN ${rec.wan4 || '无'}`);
+        return;
+      }
+    } catch(e){ /* 设备还没起来，继续等 */ }
+  }
+  toast('5 分钟内未确认恢复，稍后手动刷新页面', true);
+}
+
+$('btn-restart').onclick = async e => {
+  const btn = e.target;
+  if (!confirm('重启路由器（不是重拨）？\n设备会完全重启，LAN 和 Wi-Fi 一起断，约 1~2 分钟恢复。')) return;
+  btn.disabled = true;
+  $('#btn-check').disabled = true;
+  toast('已下发重启，正在确认设备是否掉线…');
   try {
-    const r = await api('/api/redial', {method:'POST'});
-    toast(r.ok ? '重拨成功，已拿到公网 IP' : '重拨完成，但仍未拿到公网 IP', !r.ok);
+    const r = await api('/api/restart', {method:'POST'});
+    if (!r.ok){ toast('重启失败：' + r.error, true); return; }
+    toast(r.msg || '重启指令已受理');
+    await waitRecover();
+  } catch(err){
+    // 这里必须把原因显示出来：以前点完没反应，就是因为异常被吞掉了
+    toast('重启请求失败：' + err.message, true);
+  } finally {
+    btn.disabled = false;
+    $('#btn-check').disabled = false;
     await refresh();
-  } catch(err){ toast('重拨失败：' + err.message, true); }
-  finally { e.target.disabled = false; }
+  }
 };
 
 $('btn-reset').onclick = async () => {
