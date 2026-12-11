@@ -148,6 +148,17 @@ def load_cfg() -> dict:
     return deep_merge(DEFAULT_CFG, _migrate(stored))
 
 
+def restart_target(cfg: dict) -> dict:
+    """当前生效的重启目标。页面拿它显示“到底会重启哪台”，避免打错设备。"""
+    ad = cfg.get("adapter") or {}
+    return {
+        "type": (ad.get("type") or "zte").lower(),
+        "host": ad.get("host") or "",
+        "port": int(ad.get("http_port") or 80),
+        "iface": ad.get("iface") or "",
+    }
+
+
 def save_cfg(cfg: dict) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     CFG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), "utf-8")
@@ -534,6 +545,7 @@ async def api_status(_: str = Depends(auth)):
         "day_count": state.day_count,
         "max_per_day": cfg["restart"].get("max_per_day"),
         "last_action_ts": int(state.last_action_ts),
+        "target": restart_target(cfg),
         "interval_sec": cfg.get("interval_sec"),
         "verdict_text": VERDICT_TEXT,
     }
@@ -620,22 +632,24 @@ async def api_restart(_: str = Depends(auth)):
     log.info("收到手动重启请求")
     if state.busy:
         raise HTTPException(409, "已有任务在执行")
+    # 注意：这里读的是「已保存」的配置，不是页面上还没保存的表单。
+    # 页面改了下拉框却没点保存就来重启，会打到上一次保存的设备上——前端现在会先保存。
     cfg = load_cfg()
-    ad = cfg["adapter"]
-    log.info("重启目标：%s %s（%s）", ad.get("type"), ad.get("host"), ad.get("iface"))
+    tgt = restart_target(cfg)
+    log.info("重启目标：%s %s:%s（iface=%s）", tgt["type"], tgt["host"], tgt["port"], tgt["iface"])
     state.busy = True
     try:
         # 手动重启不占每日自动重启配额（count=False）
         started, msg = await _issue_restart(cfg, count=False)
     except AdapterError as exc:
         state.busy = False
-        log.warning("重启失败：%s", exc)
-        return {"ok": False, "error": str(exc)}
-    log.info("重启指令已受理：%s", msg)
+        log.warning("重启失败（目标 %s %s）：%s", tgt["type"], tgt["host"], exc)
+        return {"ok": False, "error": str(exc), "target": tgt}
+    log.info("重启指令已受理（目标 %s %s）：%s", tgt["type"], tgt["host"], msg)
     # 立刻返回，别让浏览器干等 1~2 分钟（反代多半先超时）。
     # 等设备回来的事交给后台任务，页面靠轮询 /api/status 里 busy 转 false 得知结果。
     asyncio.create_task(_manual_recover(cfg, started, msg))
-    return {"ok": True, "msg": msg, "busy": True}
+    return {"ok": True, "msg": msg, "busy": True, "target": tgt}
 
 
 async def _manual_recover(cfg: dict, started: int, msg: str) -> None:
