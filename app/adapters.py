@@ -9,6 +9,8 @@
     ubus  OpenWrt / QWRT / 类 OpenWrt 固件，走 HTTP JSON-RPC，不需要 SSH
     ssh   任何能 SSH 登录且带 ifstatus/ifup 的 OpenWrt 系固件
     http  万能兜底，自己指定"取 WAN IP 的接口"和"触发重拨的接口"
+
+另外提供 detect_router()：给一个地址，自动判断该用哪种接入方式。
 """
 
 from __future__ import annotations
@@ -429,6 +431,227 @@ class ZteAdapter:
         if "IF_ERRORSTR" in text and "SUCC" not in text.upper():
             err = _zte_val(text, "IF_ERRORSTR") or "未知错误"
             raise AdapterError(f"路由器返回重拨失败：{err}")
+
+
+# ----------------------------------------------------------------------------
+# 固件自动识别：给一个地址，判断该用哪个适配器
+# ----------------------------------------------------------------------------
+
+TYPE_LABEL = {
+    "zte": "中兴原厂固件（网页接口）",
+    "ubus": "OpenWrt ubus（HTTP JSON-RPC）",
+    "ssh": "OpenWrt SSH",
+    "http": "自定义 HTTP 接口（兜底）",
+}
+
+# 首页标题里出现这些词，基本能定性
+ZTE_TITLE_HINTS = ("中兴", "zte", "天翼", "智能网关", "smart gateway")
+OPENWRT_TITLE_HINTS = ("luci", "openwrt", "immortalwrt", "qwrt", "lede")
+
+_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+
+
+def _norm_host(raw: str) -> str:
+    """把 http://192.168.5.1:80/foo 这种粘贴进来的地址削成纯主机名。"""
+    host = (raw or "").strip()
+    host = re.sub(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", "", host)
+    host = host.split("/")[0]
+    if "@" in host:
+        host = host.rsplit("@", 1)[-1]
+    if host.count(":") == 1:  # 带端口的写法，端口由表单单独管
+        host = host.split(":")[0]
+    return host
+
+
+async def _probe_web(host: str, port: int) -> dict:
+    """GET 首页，取标题和 Server 头。"""
+    url = f"http://{host}:{port}/"
+    out: dict[str, Any] = {"url": url, "reachable": False, "title": "", "error": ""}
+    try:
+        async with httpx.AsyncClient(
+            timeout=4, follow_redirects=True, headers={"User-Agent": _UA}
+        ) as cli:
+            r = await cli.get(url)
+            out["reachable"] = True
+            out["status_code"] = r.status_code
+            out["server"] = r.headers.get("server", "")
+            out["bytes"] = len(r.content)
+            m = re.search(r"<title[^>]*>(.*?)</title>", r.text, re.S | re.I)
+            out["title"] = re.sub(r"\s+", " ", m.group(1)).strip()[:60] if m else ""
+    except httpx.TimeoutException:
+        out["error"] = "连接超时"
+    except httpx.ConnectError:
+        out["error"] = "端口不通或被拒绝"
+    except httpx.HTTPError as exc:
+        out["error"] = str(exc).strip() or exc.__class__.__name__
+    return out
+
+
+async def _probe_zte(host: str, port: int) -> dict:
+    """中兴的登录令牌接口：能返回带 logintoken 的 JSON 就是它。"""
+    url = f"http://{host}:{port}{ZteAdapter.TOKEN_PATH}&_={int(time.time() * 1000)}"
+    out: dict[str, Any] = {"ok": False}
+    try:
+        async with httpx.AsyncClient(
+            timeout=4, follow_redirects=True, headers={"User-Agent": _UA}
+        ) as cli:
+            r = await cli.get(url)
+            data = r.json()
+        if isinstance(data, dict) and ("logintoken" in data or "_sessionToken" in data):
+            out["ok"] = True
+            out["has_token"] = bool(data.get("logintoken"))
+    except (httpx.HTTPError, ValueError):
+        pass
+    return out
+
+
+async def _probe_ubus(host: str, port: int) -> dict:
+    """POST /ubus 发一个无凭据的 session.access，能拿到 JSON-RPC 结果就说明是 OpenWrt 系。"""
+    url = f"http://{host}:{port}/ubus"
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "call",
+        "params": [
+            "00000000000000000000000000000000",
+            "session",
+            "access",
+            {},
+        ],
+    }
+    out: dict[str, Any] = {"ok": False}
+    try:
+        async with httpx.AsyncClient(
+            timeout=4, follow_redirects=True, headers={"User-Agent": _UA}
+        ) as cli:
+            r = await cli.post(url, json=payload)
+            data = r.json()
+        res = data.get("result") if isinstance(data, dict) else None
+        if isinstance(res, list) and res:
+            # 0=已授权 6=未授权，两者都证明 ubus 在工作
+            out["ok"] = True
+            out["code"] = res[0]
+    except (httpx.HTTPError, ValueError):
+        pass
+    return out
+
+
+async def _probe_ssh(host: str, port: int, timeout: float = 3.5) -> dict:
+    """读 SSH banner，dropbear 说明是 OpenWrt 系，OpenSSH 只能说能登录。"""
+    out: dict[str, Any] = {"open": False, "banner": ""}
+    writer = None
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port), timeout
+        )
+        banner = await asyncio.wait_for(reader.readline(), 3)
+        out["open"] = True
+        out["banner"] = banner.decode("utf-8", "ignore").strip()[:80]
+    except (OSError, asyncio.TimeoutError):
+        pass
+    finally:
+        if writer is not None:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:  # noqa: BLE001
+                pass
+    return out
+
+
+async def detect_router(host: str, http_port: int = 80, ssh_port: int = 22) -> dict:
+    """并行探四条线索，按可信度排序给出推荐适配器。
+
+    判定优先级（先命中先用）：
+        1. 中兴令牌接口返回 JSON         → zte  95
+        2. /ubus 返回 JSON-RPC           → ubus 90
+        3. 首页标题含中兴/天翼关键词     → zte  80
+        4. 标题像 LuCI 或 SSH banner 是 dropbear → ssh 70
+        5. SSH 端口开着（其他固件）      → ssh 55
+        6. 只有网页连得上                → http 40（兜底，需自己填接口）
+    """
+    host = _norm_host(host)
+    if not host:
+        raise AdapterError("先填路由器地址（例如 192.168.5.1）")
+
+    try:
+        http_port = int(http_port or 80)
+    except (TypeError, ValueError):
+        http_port = 80
+    try:
+        ssh_port = int(ssh_port or 22)
+    except (TypeError, ValueError):
+        ssh_port = 22
+
+    web, zte, ubus, ssh = await asyncio.gather(
+        _probe_web(host, http_port),
+        _probe_zte(host, http_port),
+        _probe_ubus(host, http_port),
+        _probe_ssh(host, ssh_port),
+    )
+
+    title = web.get("title") or ""
+    low = title.lower()
+    evidence: list[str] = []
+    kind: str | None = None
+    conf = 0
+
+    if zte.get("ok"):
+        kind, conf = "zte", 95
+        evidence.append("登录令牌接口返回了 JSON（logintoken）")
+    if ubus.get("ok"):
+        evidence.append("POST /ubus 返回 JSON-RPC")
+        if kind is None:
+            kind, conf = "ubus", 90
+    if kind is None and any(k in low for k in ZTE_TITLE_HINTS):
+        kind, conf = "zte", 80
+        evidence.append(f"首页标题「{title}」")
+    if kind is None and (
+        any(k in low for k in OPENWRT_TITLE_HINTS)
+        or "dropbear" in (ssh.get("banner") or "").lower()
+    ):
+        kind, conf = "ssh", 70
+        evidence.append(
+            "SSH banner 是 dropbear" if "dropbear" in (ssh.get("banner") or "").lower()
+            else f"首页标题「{title}」"
+        )
+    if kind is None and ssh.get("open"):
+        kind, conf = "ssh", 55
+        evidence.append(f"SSH 端口 {ssh_port} 可登录（{ssh.get('banner') or '无 banner'}）")
+    if kind is None and web.get("reachable"):
+        kind, conf = "http", 40
+        evidence.append("网页后台可达，但没有 ubus / 中兴令牌 / SSH，需要自定义接口")
+
+    if kind is None:
+        reason = web.get("error") or "端口不通"
+        raise AdapterError(
+            f"{host}:{http_port} 未识别到可用的接入方式（{reason}）。"
+            "确认地址正确、容器所在网段能访问到路由器"
+        )
+
+    # 各固件的常见默认值，前端只在字段为空时填，不覆盖用户已输入的账号密码
+    if kind == "zte":
+        suggest = {"iface": "wan1", "username": "admin", "password_note": "明文管理密码"}
+    elif kind == "ubus":
+        suggest = {"iface": "wan", "username": "root", "password_note": "路由器登录密码"}
+    elif kind == "ssh":
+        suggest = {"iface": "wan", "username": "root", "password_note": "路由器登录密码"}
+    else:
+        suggest = {"iface": "wan", "username": "", "password_note": "自定义接口不需要账号"}
+
+    return {
+        "ok": True,
+        "host": host,
+        "type": kind,
+        "label": TYPE_LABEL[kind],
+        "confidence": conf,
+        "title": title,
+        "evidence": evidence,
+        "suggest": suggest,
+        "http_port": http_port,
+        "ssh_port": ssh_port,
+        "detail": {"web": web, "zte": zte, "ubus": ubus, "ssh": ssh},
+    }
 
 
 def get_adapter(cfg: dict):
