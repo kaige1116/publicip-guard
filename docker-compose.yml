@@ -1,0 +1,23 @@
+services:
+  publicip-guard:
+    build: .
+    image: publicip-guard:latest
+    container_name: publicip-guard
+    restart: unless-stopped
+    ports:
+      - "8080:8080"          # 仅内网访问，不要映射到公网
+    volumes:
+      - ./data:/data         # 配置与历史记录都在这里
+    environment:
+      TZ: Asia/Shanghai
+      WEB_USER: admin
+      WEB_PASS: change-me-please
+      DATA_DIR: /data
+    # 如果宿主机有多网卡、且 192.168.5.5 只能从指定网卡到达，取消下面注释
+    # extra_hosts:
+    #   - "router.local:192.168.5.5"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,40 @@
+# 生产部署用：直接拉 GHCR 上的镜像，不在 NAS 上编译
+# 用法：
+#   cp .env.example .env   # 填 GHCR_OWNER 和密码
+#   docker compose -f docker-compose.prod.yml pull
+#   docker compose -f docker-compose.prod.yml up -d
+
+services:
+  publicip-guard:
+    image: ghcr.io/${GHCR_OWNER:?请在 .env 里填 GHCR_OWNER}/publicip-guard:${IMAGE_TAG:-latest}
+    container_name: publicip-guard
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-8080}:8080"   # 仅内网访问，不要映射到公网
+    volumes:
+      - ./data:/data               # 配置、历史、熔断计数都在这
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      WEB_USER: ${WEB_USER:-admin}
+      WEB_PASS: ${WEB_PASS:?请在 .env 里设置 WEB_PASS}
+      DATA_DIR: /data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import base64, os, urllib.request
+          s = os.environ.get("WEB_USER","admin") + ":" + os.environ.get("WEB_PASS","")
+          r = urllib.request.Request("http://127.0.0.1:8080/api/status",
+              headers={"Authorization": "Basic " + base64.b64encode(s.encode()).decode()})
+          urllib.request.urlopen(r, timeout=4)
+      interval: 60s
+      timeout: 6s
+      start_period: 20s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

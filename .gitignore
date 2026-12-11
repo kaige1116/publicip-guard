@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 运行期数据（配置里有路由器密码，绝不能进仓库）
+data/
+.env
+
+# 构建产物
+*.zip
+*.tar
+*.tar.gz
