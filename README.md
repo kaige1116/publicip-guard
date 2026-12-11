@@ -88,8 +88,8 @@ tracert -d -h 3 223.5.5.5      # Windows
 curl -s http://192.168.5.1/ | grep -o '<title>[^<]*'
 
 # 中兴原厂固件：取登录令牌应该返回 JSON
-# 注意必须带 Referer 和 X-Requested-With，否则这个接口直接回 404
-curl -s "http://192.168.5.1/?_type=loginsceneData&_tag=login_token_json&_=$(date +%s%3N)" \
+# 关键：URL 里除 _type 和 _tag 之外，不要再加任何参数
+curl -s "http://192.168.5.1/?_type=loginsceneData&_tag=login_token_json" \
   -H "Referer: http://192.168.5.1/" -H "X-Requested-With: XMLHttpRequest"
 ```
 
@@ -154,11 +154,12 @@ POST /?_type=loginData&_tag=login_entry
      &Frm_Logintoken=&captchaCode=&_sessionTOKEN=<_sessionToken>
 ```
 
-三个实测过的坑，前两个是真正导致「明明密码对却登不上」的原因：
+四个实测过的坑，前两个是真正导致「明明密码对却登不上」的原因：
 
 - **请求体末尾必须带 `_sessionTOKEN`**。拦截器原文是 `t+="_sessionTOKEN="+g_sessionTmpToken`，对所有 POST 生效。缺了它固件直接判 `e_csrf_check_fail`（页面过期），跟密码对不对无关。
 - **失败时 `sess_token` 也是非空的**。密码错时固件回的是 `{"lockingTime":-1,"sess_token":"8936...","loginErrMsg":"密码错误，请重新输入","loginErrType":"e_invalid_user_pwd"}`，所以「拿到 sess_token」不能当成功标志；只有既没有 `loginErrType`、也没有 `loginErrMsg` 才算登录成功。
-- **必须带 `Referer` 和 `Origin`**，且 `Origin` 不能带 `:80` 端口。固件对整串做比对，写成 `http://ip:80` 同样会被判「页面过期」。另外取令牌接口在缺 `Referer` / `X-Requested-With` 时会直接返回 **404**，自动识别会被带偏。
+- **URL 里不能追加任何参数**。固件按 `_type` + `_tag` 严格路由，多带一个 `&_=1688888888888`（常见的防缓存写法）就直接回 **404**，自动识别会把中兴判成「不是中兴」，读 WAN 和重拨也会一起失败。实测：原样 URL 无论带不带请求头都返回 `{"_sessionToken":"...","logintoken":"..."}`，加了时间戳立刻 404。
+- **`Referer` / `Origin` 要带**（`Origin` 不能带 `:80` 端口）。固件对整串做比对，写成 `http://ip:80` 会被判「页面过期」。请求头不是必要条件，但带上更贴近浏览器，能避开部分固件版本的来源校验。
 
 账号一栏虽然网页上只有一个密码框，但接口层 `Username` 不能为空（空串判 `e_csrf_check_fail`），适配器在为空时自动补 `admin`。
 

@@ -205,8 +205,9 @@ class ZteAdapter:
         )
 
     async def _get(self, cli: httpx.AsyncClient, path: str) -> httpx.Response:
-        # 时间戳直接拼进 URL：用 params 传会覆盖原有查询串，导致 _tag 丢失
-        url = f"{self.base}{path}&_={int(time.time() * 1000)}"
+        # 绝对不能在查询串后面追加任何参数（含 &_=时间戳 这种防缓存写法）：
+        # 固件按 _type + _tag 严格路由，多一个参数直接回 404，实测 2026-12-11 复现。
+        url = f"{self.base}{path}"
         try:
             return await cli.get(url)
         except httpx.TimeoutException as exc:
@@ -437,11 +438,12 @@ async def _probe_web(host: str, port: int) -> dict:
 
 async def _probe_zte(host: str, port: int) -> dict:
     """中兴的登录令牌接口：能返回带 logintoken 的 JSON 就是它。"""
-    url = f"http://{host}:{port}{ZteAdapter.TOKEN_PATH}&_={int(time.time() * 1000)}"
+    # URL 必须原样，多带 &_=时间戳 之类的参数固件直接 404，会漏判成「不是中兴」
+    url = f"http://{host}:{port}{ZteAdapter.TOKEN_PATH}"
     out: dict[str, Any] = {"ok": False}
     try:
-        # 实测：不带 Referer / X-Requested-With 时这个接口直接回 404，
-        # 会漏判成「不是中兴」
+        # 带 Referer / X-Requested-With 更贴近浏览器（实测这两颗头不是必要条件，
+        # 但带上不会出错，能避开部分固件版本的来源校验）
         async with httpx.AsyncClient(
             timeout=4,
             follow_redirects=True,
