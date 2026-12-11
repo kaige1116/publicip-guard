@@ -1,9 +1,10 @@
-"""重拨逻辑回归测试（假固件，不需要真路由器）。
+"""重拨 / 重启回归测试（假固件，不需要真路由器）。
 
 跑法：  python3 tests/test_redial.py
-覆盖两个 2026-12-12 真机踩到的关键点：
+覆盖三个 2026-12-12 真机踩到的关键点：
   1. 巡天写操作必须用 vue_userif_data 里的 sessionTmpToken，用登录 sess_token 会被判 -1452「页面过期」
-  2. 两边都必须「请求发出 + 观察 UpTime 回落 / IP 变化」才算成功，不能只看回包
+  2. 重拨必须「请求发出 + 观察 UpTime 回落 / IP 变化」才算成功，不能只看回包
+  3. 重启走 vue_derestart_data，判据是设备真的掉线（而不是把它当成重拨）
 """
 
 import asyncio
@@ -37,8 +38,9 @@ class FakeZte:
         self.sess = "sess-AAA-111"
         self.wtok = "wtok-BBB-222"      # userif 里下发的写操作令牌
         self.redial_calls = 0
+        self.restart_calls = 0
         self.bad_token_calls = 0
-        self.phase = "before"           # before -> reconnecting -> after
+        self.phase = "before"           # before -> reconnecting -> after / dead
 
     def wan_xml(self):
         if self.phase == "before":
@@ -81,7 +83,11 @@ def make_zte_handler(f: FakeZte):
                     "</Instance></LUA_SESSION_TOKEN></ajax_response_xml_root>"
                 )
             elif "home_internetreg_lua" in self.path:
-                self._send(f.wan_xml())
+                if f.phase == "dead":
+                    # 重启中：接口只能返回登录页/网页，不是正常 XML
+                    self._send("<html><head><title>重启中</title></head></html>")
+                else:
+                    self._send(f.wan_xml())
             else:
                 self._send("<html>404</html>")
 
@@ -112,6 +118,24 @@ def make_zte_handler(f: FakeZte):
                     self._send(f.wan_xml())
             elif "vue_logout_data" in self.path:
                 self._send("<ajax_response_xml_root><IF_ERRORSTR>SUCC</IF_ERRORSTR></ajax_response_xml_root>")
+            elif "vue_derestart_data" in self.path:
+                # 重启：令牌错同样回 -1452；令牌对则受理，并把设备切成“重启中”
+                if "IF_ACTION=Restart" not in body:
+                    self._send("<ajax_response_xml_root><IF_ERRORSTR>ERR_ACTION</IF_ERRORSTR></ajax_response_xml_root>")
+                    return
+                if f.wtok not in body:
+                    f.bad_token_calls += 1
+                    self._send(
+                        "<ajax_response_xml_root><IF_ERRORSTR>页面过期 ，请刷新后重试。"
+                        "</IF_ERRORSTR><IF_ERRORID>-1452</IF_ERRORID></ajax_response_xml_root>"
+                    )
+                    return
+                f.restart_calls += 1
+                f.phase = "dead"
+                self._send(
+                    "<ajax_response_xml_root><IF_ERRORSTR>SUCC</IF_ERRORSTR>"
+                    "<IF_ERRORID>0</IF_ERRORID></ajax_response_xml_root>"
+                )
             else:
                 self._send("<html>404</html>")
 
@@ -242,6 +266,30 @@ async def main():
             ok("调用了 interface.up（down 后重建会话）")
         else:
             bad("调用了 interface.up", f"up_events={fu.up_events}")
+    finally:
+        srv.shutdown()
+
+    print("=== 4. 巡天：重启走 vue_derestart_data，靠设备掉线判成功 ===")
+    fz3 = FakeZte()
+    srv = serve(make_zte_handler(fz3), 18304)
+    ad3 = ZteAdapter({"host": "127.0.0.1", "http_port": 18304, "username": "admin", "password": "x", "iface": "wan1"})
+    try:
+        try:
+            msg = await ad3.restart()
+            if "重启" in msg:
+                ok("restart() 返回受理文案")
+            else:
+                bad("restart() 返回受理文案", f"文案不对: {msg}")
+        except AdapterError as exc:
+            bad("restart() 返回受理文案", str(exc))
+        if fz3.restart_calls == 1:
+            ok("重启请求走 vue_derestart_data 且被受理")
+        else:
+            bad("重启请求走 vue_derestart_data", f"calls={fz3.restart_calls}")
+        if fz3.bad_token_calls == 0:
+            ok("重启同样使用 sessionTmpToken（没触发 -1452）")
+        else:
+            bad("重启同样使用 sessionTmpToken", f"bad={fz3.bad_token_calls}")
     finally:
         srv.shutdown()
 
