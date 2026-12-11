@@ -97,16 +97,15 @@ curl -s "http://192.168.5.1/?_type=loginsceneData&_tag=login_token_json&_=$(date
 
 ## 自动识别固件类型
 
-填好「路由器地址」之后页面会自动探一次（停止输入 `800ms` 触发），也可以点地址右边的「识别」按钮手动触发。背后是四条并行的短探测，每条 4 秒超时：
+填好「路由器地址」之后页面会自动探一次（停止输入 `800ms` 触发），也可以点地址右边的「识别」按钮手动触发。背后是三条并行的短探测，每条 4 秒超时：
 
 | 线索 | 怎么探 | 命中结论 |
 | --- | --- | --- |
 | 中兴令牌接口 | `GET /?_type=loginsceneData&_tag=login_token_json` 是否返回带 `logintoken` 的 JSON | `zte`（置信度 95） |
 | ubus | `POST /ubus` 发不带凭据的 `session.access`，能否拿到 JSON-RPC 结果 | `ubus`（90） |
-| 首页标题 | `<title>` 里是否含 中兴 / 天翼 / LuCI / OpenWrt 等词 | `zte` 80、`ssh` 70 |
-| SSH banner | 连 SSH 端口读首行，`SSH-2.0-dropbear` 即 OpenWrt 系 | `ssh` 70 |
+| 首页标题 | `<title>` 里是否含 中兴 / 天翼 / LuCI / OpenWrt 等词 | `zte` 80、`ubus` 70 |
 
-四条都不中、只有网页打得开 → 兜底到 `http`（置信度 40），需要自己填状态接口和重拨接口。判定优先级就是上表顺序，先命中先用。
+两条都不中会直接报错，不再兜底到「自定义接口」。判定优先级就是上表顺序，先命中先用。
 
 识别只做两件事：切好「接入方式」下拉，以及在字段为空、或字段还停在另一类固件默认值时补 WAN 名（`wan1`/`wan`）和常用账号（`admin`/`root`）。**已输入的密码永远不会被覆盖**，识别完仍要点「保存配置」才生效。
 
@@ -115,12 +114,12 @@ curl -s "http://192.168.5.1/?_type=loginsceneData&_tag=login_token_json&_=$(date
 ```bash
 curl -s -u admin:你的网页密码 -X POST http://<守卫地址>:8080/api/probe \
   -H 'Content-Type: application/json' \
-  -d '{"host":"192.168.5.1","http_port":80,"ssh_port":22}'
+  -d '{"host":"192.168.5.1","http_port":80}'
 ```
 
-返回里 `type` 是推荐适配器，`confidence` 是置信度，`evidence` 是人话解释，`detail` 是四条原始探测结果（排错时看这个）。
+返回里 `type` 是推荐适配器，`confidence` 是置信度，`evidence` 是人话解释，`detail` 是三条原始探测结果（排错时看这个）。
 
-## 四种接入方式怎么选
+## 两种接入方式
 
 ### 中兴原厂固件（巡天 / 天翼网关）
 
@@ -142,17 +141,24 @@ curl -s -u admin:你的网页密码 -X POST http://<守卫地址>:8080/api/probe
 - 密码：**路由器管理密码的明文**，程序自己算 SHA256
 - WAN 实例：`wan1`（双 WAN 的第二条是 `wan2`）
 
-巡天的网页登录页只有一个密码框，但接口层实测**账号不能为空**：`Username` 传空串会被固件判成 `e_csrf_check_fail`（页面过期），随便填 `admin` 就能通过；同时登录 `POST` 必须带 `Referer: http://<路由器IP>:<端口>/`，否则不论密码对错都是「页面过期」。适配器已经把这两个头带上了，所以界面上填 `admin` + 明文密码即可。
+登录细节是从官方前端 `app.js` 的登录函数里逐字对出来的：`Password = sha256(明文密码 + logintoken)`，请求体是 `Username` / `Password` / `action=login` / `Frm_Logintoken`（空串）/ `captchaCode`（空串）。
 
-登录失败时适配器会区分三种情况，方便定位：
+两个实测过的坑：
+
+- **账号不能为空**。网页上虽然只有一个密码框，但接口层 `Username` 传空串会被固件判成 `e_csrf_check_fail`（页面过期），填 `admin` 就过。适配器在用户名为空时会自动补 `admin`。
+- **必须带 `Referer` 和 `Origin`**，且 `Origin` 不能带 `:80` 端口。固件是对整串做比对的，写成 `http://ip:80` 同样会被判「页面过期」。适配器已经按浏览器的写法处理。
+
+登录是否成功，**只看登录接口自己的返回**（返回里有没有 `sess_token`），不再靠「再读一次 WAN 状态」猜——之前那样只要 WAN 那次读取被拒，就会误报成「密码不对」。
+
+失败时按服务端返回分三类：
 
 | 服务端返回 | 界面提示 | 含义 |
 | --- | --- | --- |
-| `e_csrf_check_fail` | 拒绝了这次登录（页面过期 / CSRF 校验失败） | 请求头或用户名为空，和密码无关，不重试 |
-| `e_login_locked_tips` | 因连续登录失败被临时锁定，等待约 N 秒 | 已进入锁定窗口，锁定期间再试只会继续失败 |
-| 其它 | 用户名或密码不对 | 密码错；程序会先试 SHA256、再试明文 |
+| `e_csrf_check_fail` | 拒绝了这次登录（页面过期 / CSRF 校验失败） | 请求头或用户名为空，与密码无关，不重试 |
+| `e_login_locked_tips` | 因连续登录失败被临时锁定，等待约 N 秒 | 已进入锁定窗口，再试只会继续失败 |
+| 其它 / 没有 `sess_token` | 登录失败，附服务端原文 | 密码错，或填的是 Wi-Fi 密码而非后台密码 |
 
-注意连续输错会触发锁定（巡天实测封 `60` 秒级窗口，累计 5 次左右开始），锁定期间连浏览器也登不进去，所以别在密码不确定时反复点「测试连接」。
+连续输错会触发锁定（实测封 `60` 秒级窗口），锁定期间连浏览器也登不进去，所以别在密码不确定时反复点「测试连接」。
 
 ### ubus
 
@@ -165,21 +171,6 @@ curl -s -u admin:你的网页密码 -X POST http://<守卫地址>:8080/api/probe
 /etc/init.d/rpcd status
 ubus list | grep network.interface
 ```
-
-### SSH
-
-适用于能开 SSH 的 OpenWrt 系固件，但 ubus 因为权限配置不通的情况。用的是 `ifstatus wan` / `ifdown` / `ifup`。
-
-需要路由器 SSH 允许密码登录，或者后续可以给容器挂 SSH 私钥（当前版本用密码）。
-
-### 自定义 HTTP
-
-既没有 ubus、也不支持 zte、又不能 SSH 的设备（华为、小米、部分光猫）走这条。原理是你提供两个 URL：
-
-- **状态接口**：返回 JSON，用字段路径告诉程序从哪里取 WAN IP，比如 `data.wan.ip`
-- **重拨接口**：调一次就触发重拨的 URL，可以是 GET 也可以是 POST，能带请求体
-
-字段路径支持数组下标，比如 `ipv4-address.0.address`。
 
 ## 重拨策略的几个护栏
 
