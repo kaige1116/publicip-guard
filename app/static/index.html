@@ -95,8 +95,6 @@ textarea{resize:vertical;min-height:60px}
       <select id="c-type">
         <option value="zte">中兴原厂固件（巡天 / 天翼网关）</option>
         <option value="ubus">OpenWrt ubus</option>
-        <option value="ssh">OpenWrt SSH</option>
-        <option value="http">自定义 HTTP 接口</option>
       </select>
       <div class="hint" id="type-hint"></div>
     </div>
@@ -112,21 +110,6 @@ textarea{resize:vertical;min-height:60px}
     <div><label>密码</label><input id="c-pass" type="password" placeholder="路由器管理密码（明文）"></div>
     <div><label>WAN 接口名</label><input id="c-iface" placeholder="wan1"></div>
     <div><label>HTTP 端口</label><input id="c-hport" placeholder="80"></div>
-    <div><label>SSH 端口</label><input id="c-sport" placeholder="22"></div>
-  </div>
-
-  <div id="http-block" class="hidden">
-    <h2>自定义 HTTP 接口</h2>
-    <div class="fields">
-      <div><label>状态接口 URL</label><input id="c-st-url" placeholder="https://api.ipify.org"></div>
-      <div><label>状态接口方法</label><input id="c-st-method" placeholder="GET"></div>
-      <div><label>WAN IPv4 字段路径</label><input id="c-wan-key" placeholder="data.wan.ip"></div>
-      <div><label>WAN IPv6 字段路径</label><input id="c-wan6-key" placeholder="data.wan.ip6"></div>
-      <div><label>重拨接口 URL</label><input id="c-rd-url" placeholder="http://192.168.5.1/cgi-bin/redial"></div>
-      <div><label>重拨接口方法</label><input id="c-rd-method" placeholder="POST"></div>
-      <div style="grid-column:1/-1"><label>状态接口请求体（可选）</label><textarea id="c-st-body"></textarea></div>
-      <div style="grid-column:1/-1"><label>重拨接口请求体（可选）</label><textarea id="c-rd-body"></textarea></div>
-    </div>
   </div>
 
   <h2>重拨策略</h2>
@@ -189,9 +172,7 @@ const VT = {
 };
 const HINTS = {
   zte:'中兴原厂固件：网页登录后调 PPPONRECONNECT 重新拨号。用户名一般 admin，WAN 实例填 wan1。',
-  ubus:'走 uhttpd 的 /ubus JSON-RPC，不需要 SSH。OpenWrt / QWRT 刷机固件首选。',
-  ssh:'SSH 登录后执行 ifstatus / ifup，适用于能开 SSH 的 OpenWrt 系固件。',
-  http:'万能兜底：自己指定取 WAN IP 的接口和触发重拨的接口，适用于原厂固件或光猫。'
+  ubus:'走 uhttpd 的 /ubus JSON-RPC。OpenWrt / QWRT 刷机固件用这个。',
 };
 
 let cfg = null, timer = null;
@@ -254,11 +235,7 @@ async function refresh(){
 const P = {
   'c-type':'adapter.type', 'c-host':'adapter.host', 'c-user':'adapter.username',
   'c-pass':'adapter.password', 'c-iface':'adapter.iface',
-  'c-hport':'adapter.http_port', 'c-sport':'adapter.ssh_port',
-  'c-st-url':'adapter.http.status_url', 'c-st-method':'adapter.http.status_method',
-  'c-wan-key':'adapter.http.wan_key', 'c-wan6-key':'adapter.http.wan6_key',
-  'c-rd-url':'adapter.http.redial_url', 'c-rd-method':'adapter.http.redial_method',
-  'c-st-body':'adapter.http.status_body', 'c-rd-body':'adapter.http.redial_body',
+  'c-hport':'adapter.http_port',
   'c-interval':'interval_sec',
   'r-enabled':'redial.enabled', 'r-triggers':'redial.triggers', 'r-gap':'redial.min_gap_sec',
   'r-max':'redial.max_per_day', 'r-wait':'redial.wait_after_up_sec', 'r-fail':'redial.fail_limit',
@@ -285,14 +262,13 @@ function fillForm(c){
     else if (el.multiple) [...el.options].forEach(o => o.selected = (v||[]).includes(o.value));
     else el.value = v == null ? '' : v;
   });
-  $('http-block').classList.toggle('hidden', c.adapter.type !== 'http');
   $('type-hint').textContent = HINTS[c.adapter.type] || '';
 }
 
 function readForm(){
   const out = JSON.parse(JSON.stringify(cfg));
   const bools = {'r-enabled':'redial.enabled','r-quiet':'redial.use_quiet_hours'};
-  const nums = ['c-hport','c-sport','c-interval','r-gap','r-max','r-wait','r-fail'];
+  const nums = ['c-hport','c-interval','r-gap','r-max','r-wait','r-fail'];
   Object.entries(P).forEach(([id, path]) => {
     const el = $(id); if (!el) { console.warn('[公网IP守卫] 找不到字段', id); return; }
     let v;
@@ -366,7 +342,6 @@ $('btn-save').onclick = async e => {
 };
 
 $('c-type').onchange = () => {
-  $('http-block').classList.toggle('hidden', $('c-type').value !== 'http');
   $('type-hint').textContent = HINTS[$('c-type').value] || '';
 };
 
@@ -420,7 +395,6 @@ async function probe(auto){
     const r = await api('/api/probe', {method:'POST', body: JSON.stringify({
       host,
       http_port: Number($('c-hport').value) || 80,
-      ssh_port: Number($('c-sport').value) || 22,
     })});
     if (seq !== probeSeq) return;
     if (!r.ok) { setProbeHint('识别失败：' + r.error, 'warn'); return; }
