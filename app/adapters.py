@@ -4,11 +4,9 @@
     get_status() -> {"up": bool, "wan4": str|None, "wan6": str|None, "raw": Any}
     redial()     -> None
 
-支持四种接入方式：
-    zte   中兴原厂固件（巡天、天翼网关等），网页登录后调 PPPONRECONNECT 重拨
-    ubus  OpenWrt / QWRT / 类 OpenWrt 固件，走 HTTP JSON-RPC，不需要 SSH
-    ssh   任何能 SSH 登录且带 ifstatus/ifup 的 OpenWrt 系固件
-    http  万能兜底，自己指定"取 WAN IP 的接口"和"触发重拨的接口"
+只支持两种接入方式：
+    zte   中兴原厂固件（巡天 / 天翼网关），网页登录后调 PPPONRECONNECT 重拨
+    ubus  OpenWrt / QWRT / 类 OpenWrt 固件，走 HTTP JSON-RPC，不需要装任何东西
 
 另外提供 detect_router()：给一个地址，自动判断该用哪种接入方式。
 """
@@ -148,134 +146,6 @@ class UbusAdapter:
         await self._call(sid, obj, "up")
 
 
-class SshAdapter:
-    """SSH 到路由器执行 ifstatus / ifdown / ifup。"""
-
-    def __init__(self, cfg: dict):
-        self.c = cfg
-
-    @property
-    def iface(self) -> str:
-        return self.c.get("iface") or "wan"
-
-    def _run_blocking(self, cmd: str) -> str:
-        try:
-            import paramiko
-        except ImportError as exc:  # pragma: no cover
-            raise AdapterError("缺少 paramiko 依赖，无法使用 SSH 适配器") from exc
-
-        client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        try:
-            client.connect(
-                self.c["host"],
-                port=int(self.c.get("ssh_port") or 22),
-                username=self.c.get("username") or "root",
-                password=self.c.get("password") or None,
-                timeout=10,
-                banner_timeout=10,
-                auth_timeout=10,
-            )
-            _, stdout, stderr = client.exec_command(cmd, timeout=25)
-            out = stdout.read().decode("utf-8", "ignore")
-            err = stderr.read().decode("utf-8", "ignore")
-        except Exception as exc:  # paramiko 异常类型较杂，统一转换
-            raise AdapterError(f"SSH 执行失败：{exc}") from exc
-        finally:
-            client.close()
-        if not out.strip() and err.strip():
-            raise AdapterError(err.strip()[:300])
-        return out
-
-    async def _shell(self, cmd: str) -> str:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._run_blocking, cmd)
-
-    async def get_status(self) -> dict:
-        out = await self._shell(f"ifstatus {self.iface}")
-        try:
-            st = json.loads(out)
-        except json.JSONDecodeError as exc:
-            raise AdapterError(f"ifstatus 输出不是 JSON：{out[:200]}") from exc
-        return {
-            "up": bool(st.get("up")),
-            "wan4": pick_ipv4(st.get("ipv4-address")),
-            "wan6": pick_global_ipv6(st.get("ipv6-address")),
-            "raw": st,
-        }
-
-    async def redial(self) -> None:
-        iface = self.iface
-        await self._shell(f"ifdown {iface}; sleep 5; ifup {iface}")
-
-
-def dig(data: Any, path: str) -> Any:
-    """按 a.b.0.c 的形式取值，取不到返回 None。"""
-    cur = data
-    for part in (path or "").split("."):
-        if part == "":
-            return None
-        if isinstance(cur, list):
-            try:
-                cur = cur[int(part)]
-            except (ValueError, IndexError):
-                return None
-        elif isinstance(cur, dict):
-            if part not in cur:
-                return None
-            cur = cur[part]
-        else:
-            return None
-    return cur
-
-
-class HttpAdapter:
-    """完全自定义：请求一个 URL 取 WAN IP，请求另一个 URL 触发重拨。"""
-
-    def __init__(self, cfg: dict):
-        self.c = cfg
-
-    @property
-    def h(self) -> dict:
-        return self.c.get("http") or {}
-
-    async def _request(self, prefix: str) -> Any:
-        h = self.h
-        url = h.get(f"{prefix}_url")
-        if not url:
-            raise AdapterError(f"HTTP 适配器未配置 {prefix}_url")
-        body = h.get(f"{prefix}_body") or ""
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as cli:
-            r = await cli.request(
-                h.get(f"{prefix}_method") or "GET",
-                url,
-                headers=h.get(f"{prefix}_headers") or {},
-                content=body.encode() if body else None,
-            )
-            if r.status_code >= 400:
-                raise AdapterError(f"{prefix} 请求返回 HTTP {r.status_code}")
-            text = r.text
-        try:
-            return json.loads(text)
-        except ValueError:
-            return text
-
-    async def get_status(self) -> dict:
-        data = await self._request("status")
-        h = self.h
-        wan4 = dig(data, h.get("wan_key") or "") if h.get("wan_key") else None
-        wan6 = dig(data, h.get("wan6_key") or "") if h.get("wan6_key") else None
-        return {
-            "up": bool(wan4 or wan6),
-            "wan4": str(wan4) if wan4 else None,
-            "wan6": str(wan6) if wan6 else None,
-            "raw": data,
-        }
-
-    async def redial(self) -> None:
-        await self._request("redial")
-
-
 def _zte_block(text: str, tag: str) -> str | None:
     """截出 <tag>...</tag> 的第一段内容，中兴的 XML 是嵌套的，正则够了。"""
     m = re.search(rf"<{tag}>(.*?)</{tag}>", text, re.S)
@@ -309,15 +179,25 @@ class ZteAdapter:
         port = self.c.get("http_port") or 80
         return f"http://{self.c['host']}:{port}"
 
+    @property
+    def origin(self) -> str:
+        """浏览器里的 window.origin 写法：80 端口不带后缀。
+
+        实测这台固件会对 Origin 做字符串比对，写成 http://ip:80 会被判「页面过期」。
+        """
+        port = int(self.c.get("http_port") or 80)
+        host = self.c["host"]
+        return f"http://{host}" if port == 80 else f"http://{host}:{port}"
+
     def _client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
             timeout=15,
             follow_redirects=True,
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-                # 巡天固件对登录 POST 做 CSRF 校验：实测缺 Referer 一律回「页面过期」
-                "Referer": self.base + "/",
-                "Origin": self.base,
+                # 巡天固件对登录 POST 做 CSRF 校验：缺 Referer / Origin 会回「页面过期」
+                "Referer": self.origin + "/",
+                "Origin": self.origin,
                 "X-Requested-With": "XMLHttpRequest",
             },
         )
@@ -347,78 +227,77 @@ class ZteAdapter:
             return False
         return head.startswith("<")
 
-    async def _is_logged_in(self, cli: httpx.AsyncClient) -> bool:
-        r = await self._get(cli, self.WAN_PATH)
-        return self._looks_like_xml(r.text)
-
     @staticmethod
     def _login_result(resp: httpx.Response) -> tuple:
-        """解析登录响应，返回 (错误类型, 等待秒数, 服务端原文)。
+        """解析登录响应，返回 (错误类型, 等待秒数, 服务端原文, 会话令牌)。
 
-        巡天固件正常登录成功时返回空对象；失败时 loginErrType 区分原因：
-        e_csrf_check_fail   CSRF 校验没过（缺 Referer 或 Username 为空）
+        巡天固件登录成功时返回 {"sess_token": "..."}，失败时 loginErrType 区分原因：
+        e_csrf_check_fail   CSRF 校验没过（缺 Referer / 用户名为空）
         e_login_locked_tips 连续失败被锁，lockingTime 是剩余秒数
-        其它（如空字符串）一般是密码错误。
+        其它一般是密码错误。
         """
         try:
             data = resp.json() or {}
         except ValueError:
-            return "", 0, ""
+            return "e_not_json", 0, resp.text[:120], ""
         if not isinstance(data, dict):
-            return "", 0, ""
+            return "e_not_json", 0, resp.text[:120], ""
         err = str(data.get("loginErrType") or "")
         try:
             wait = int(data.get("lockingTime") or 0)
         except (TypeError, ValueError):
             wait = 0
+        sess = str(data.get("sess_token") or data.get("_sessionToken") or "")
         # 未失败时 lockingTime 是 -1 或 0，只有锁定状态才是正数
-        return err, wait if wait > 0 else 0, str(data.get("loginErrMsg") or "")
+        return err, wait if wait > 0 else 0, str(data.get("loginErrMsg") or ""), sess
 
     async def _login(self, cli: httpx.AsyncClient) -> None:
+        """登录。成功与否只看登录接口自己的返回，不再靠「再读一次 WAN」猜测。
+
+        顺带一说：密码算法是对着官方前端 app.js 的登录函数写的——
+        Password = sha256(明文密码 + logintoken)，字段
+        Username / Password / action=login / Frm_Logintoken / captchaCode。
+        """
         user = self.c.get("username") or "admin"
         raw_pwd = self.c.get("password") or ""
-        last_err = ""
-        # 密码可能是 sha256(密码+token) 的十六进制，也可能是明文，两个都试一次
-        for attempt in range(2):
-            r = await self._get(cli, self.TOKEN_PATH)
-            try:
-                token = str(r.json().get("logintoken") or "")
-            except ValueError as exc:
-                raise AdapterError("取登录令牌失败：返回的不是 JSON，可能不是中兴固件") from exc
-            if attempt == 0:
-                pwd = hashlib.sha256((raw_pwd + token).encode()).hexdigest()
-            else:
-                pwd = raw_pwd
-            resp = await cli.post(
-                self.base + self.LOGIN_PATH,
-                data={
-                    "Username": user,
-                    "Password": pwd,
-                    "action": "login",
-                    "Frm_Logintoken": "",
-                    "captchaCode": "",
-                },
-            )
-            err, wait, msg = self._login_result(resp)
-            # 这两类错误重试只会继续刷失败次数，直接抛出
-            if err == "e_csrf_check_fail":
-                raise AdapterError(
-                    "中兴路由器拒绝了这次登录（页面过期 / CSRF 校验失败）："
-                    f"请求已带 Referer 与用户名 {user}，请确认固件版本是否不同，"
-                    "或先用浏览器登录一次确认账号可用"
-                )
-            if err == "e_login_locked_tips":
-                raise AdapterError(
-                    f"中兴路由器因连续登录失败被临时锁定，需等待约 {wait or 60} 秒；"
-                    "锁定期间任何登录都会失败，请稍后再点检查"
-                )
-            if await self._is_logged_in(cli):
-                return
-            last_err = msg or err
-        raise AdapterError(
-            f"中兴路由器登录失败：用户名或密码不对（当前用户名 {user}）。"
-            f"密码要填路由器管理密码的明文；服务端提示：{last_err or '无'}"
+        if not raw_pwd:
+            raise AdapterError("还没填路由器管理密码（填管理后台的登录密码明文）")
+
+        r = await self._get(cli, self.TOKEN_PATH)
+        try:
+            token = str(r.json().get("logintoken") or "")
+        except ValueError as exc:
+            raise AdapterError("取登录令牌失败：返回的不是 JSON，可能不是中兴固件") from exc
+
+        pwd = hashlib.sha256((raw_pwd + token).encode()).hexdigest()
+        resp = await cli.post(
+            self.base + self.LOGIN_PATH,
+            data={
+                "Username": user,
+                "Password": pwd,
+                "action": "login",
+                "Frm_Logintoken": "",
+                "captchaCode": "",
+            },
         )
+        err, wait, msg, sess = self._login_result(resp)
+
+        if err == "e_csrf_check_fail":
+            raise AdapterError(
+                "中兴路由器拒绝了这次登录（页面过期 / CSRF 校验失败）："
+                "多半是用户名留空或固件版本不同，先用浏览器登录一次确认后台能进"
+            )
+        if err == "e_login_locked_tips":
+            raise AdapterError(
+                f"中兴路由器因连续登录失败被临时锁定，需等待约 {wait or 60} 秒；"
+                "锁定期间任何登录都会失败，请稍后再点检查"
+            )
+        if err or not sess:
+            detail = msg or err or "没有拿到 sess_token"
+            raise AdapterError(
+                f"中兴路由器登录失败（用户名 {user}）：{detail}。"
+                "密码要填管理后台的登录密码明文，不要填 Wi-Fi 密码"
+            )
 
     async def _wan_xml(self, cli: httpx.AsyncClient) -> str:
         r = await self._get(cli, self.WAN_PATH)
@@ -486,8 +365,6 @@ class ZteAdapter:
 TYPE_LABEL = {
     "zte": "中兴原厂固件（网页接口）",
     "ubus": "OpenWrt ubus（HTTP JSON-RPC）",
-    "ssh": "OpenWrt SSH",
-    "http": "自定义 HTTP 接口（兜底）",
 }
 
 # 首页标题里出现这些词，基本能定性
@@ -582,39 +459,14 @@ async def _probe_ubus(host: str, port: int) -> dict:
     return out
 
 
-async def _probe_ssh(host: str, port: int, timeout: float = 3.5) -> dict:
-    """读 SSH banner，dropbear 说明是 OpenWrt 系，OpenSSH 只能说能登录。"""
-    out: dict[str, Any] = {"open": False, "banner": ""}
-    writer = None
-    try:
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port), timeout
-        )
-        banner = await asyncio.wait_for(reader.readline(), 3)
-        out["open"] = True
-        out["banner"] = banner.decode("utf-8", "ignore").strip()[:80]
-    except (OSError, asyncio.TimeoutError):
-        pass
-    finally:
-        if writer is not None:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:  # noqa: BLE001
-                pass
-    return out
-
-
-async def detect_router(host: str, http_port: int = 80, ssh_port: int = 22) -> dict:
-    """并行探四条线索，按可信度排序给出推荐适配器。
+async def detect_router(host: str, http_port: int = 80) -> dict:
+    """给一个地址，判断是「中兴原厂固件」还是「OpenWrt」，本项目只支持这两类。
 
     判定优先级（先命中先用）：
-        1. 中兴令牌接口返回 JSON         → zte  95
-        2. /ubus 返回 JSON-RPC           → ubus 90
-        3. 首页标题含中兴/天翼关键词     → zte  80
-        4. 标题像 LuCI 或 SSH banner 是 dropbear → ssh 70
-        5. SSH 端口开着（其他固件）      → ssh 55
-        6. 只有网页连得上                → http 40（兜底，需自己填接口）
+        1. 中兴登录令牌接口返回带 logintoken 的 JSON  → zte  95
+        2. POST /ubus 返回 JSON-RPC                   → ubus 90
+        3. 首页标题含 中兴 / 天翼 / 智能网关          → zte  80
+        4. 首页标题含 LuCI / OpenWrt / QWRT           → ubus 70
     """
     host = _norm_host(host)
     if not host:
@@ -624,16 +476,11 @@ async def detect_router(host: str, http_port: int = 80, ssh_port: int = 22) -> d
         http_port = int(http_port or 80)
     except (TypeError, ValueError):
         http_port = 80
-    try:
-        ssh_port = int(ssh_port or 22)
-    except (TypeError, ValueError):
-        ssh_port = 22
 
-    web, zte, ubus, ssh = await asyncio.gather(
+    web, zte, ubus = await asyncio.gather(
         _probe_web(host, http_port),
         _probe_zte(host, http_port),
         _probe_ubus(host, http_port),
-        _probe_ssh(host, ssh_port),
     )
 
     title = web.get("title") or ""
@@ -644,7 +491,7 @@ async def detect_router(host: str, http_port: int = 80, ssh_port: int = 22) -> d
 
     if zte.get("ok"):
         kind, conf = "zte", 95
-        evidence.append("登录令牌接口返回了 JSON（logintoken）")
+        evidence.append("中兴登录令牌接口返回了带 logintoken 的 JSON")
     if ubus.get("ok"):
         evidence.append("POST /ubus 返回 JSON-RPC")
         if kind is None:
@@ -652,38 +499,21 @@ async def detect_router(host: str, http_port: int = 80, ssh_port: int = 22) -> d
     if kind is None and any(k in low for k in ZTE_TITLE_HINTS):
         kind, conf = "zte", 80
         evidence.append(f"首页标题「{title}」")
-    if kind is None and (
-        any(k in low for k in OPENWRT_TITLE_HINTS)
-        or "dropbear" in (ssh.get("banner") or "").lower()
-    ):
-        kind, conf = "ssh", 70
-        evidence.append(
-            "SSH banner 是 dropbear" if "dropbear" in (ssh.get("banner") or "").lower()
-            else f"首页标题「{title}」"
-        )
-    if kind is None and ssh.get("open"):
-        kind, conf = "ssh", 55
-        evidence.append(f"SSH 端口 {ssh_port} 可登录（{ssh.get('banner') or '无 banner'}）")
-    if kind is None and web.get("reachable"):
-        kind, conf = "http", 40
-        evidence.append("网页后台可达，但没有 ubus / 中兴令牌 / SSH，需要自定义接口")
+    if kind is None and any(k in low for k in OPENWRT_TITLE_HINTS):
+        kind, conf = "ubus", 70
+        evidence.append(f"首页标题「{title}」")
 
     if kind is None:
-        reason = web.get("error") or "端口不通"
+        reason = web.get("error") or "两个接口都没响应"
         raise AdapterError(
-            f"{host}:{http_port} 未识别到可用的接入方式（{reason}）。"
-            "确认地址正确、容器所在网段能访问到路由器"
+            f"{host}:{http_port} 既不是中兴原厂固件（无登录令牌接口），"
+            f"也不是 OpenWrt（无 ubus）：{reason}"
         )
 
-    # 各固件的常见默认值，前端只在字段为空时填，不覆盖用户已输入的账号密码
     if kind == "zte":
-        suggest = {"iface": "wan1", "username": "admin", "password_note": "明文管理密码"}
-    elif kind == "ubus":
-        suggest = {"iface": "wan", "username": "root", "password_note": "路由器登录密码"}
-    elif kind == "ssh":
-        suggest = {"iface": "wan", "username": "root", "password_note": "路由器登录密码"}
+        suggest = {"iface": "wan1", "username": "admin", "password_note": "管理后台登录密码明文"}
     else:
-        suggest = {"iface": "wan", "username": "", "password_note": "自定义接口不需要账号"}
+        suggest = {"iface": "wan", "username": "root", "password_note": "路由器登录密码"}
 
     return {
         "ok": True,
@@ -695,19 +525,14 @@ async def detect_router(host: str, http_port: int = 80, ssh_port: int = 22) -> d
         "evidence": evidence,
         "suggest": suggest,
         "http_port": http_port,
-        "ssh_port": ssh_port,
-        "detail": {"web": web, "zte": zte, "ubus": ubus, "ssh": ssh},
+        "detail": {"web": web, "zte": zte, "ubus": ubus},
     }
 
 
 def get_adapter(cfg: dict):
-    kind = (cfg.get("type") or "ubus").lower()
+    kind = (cfg.get("type") or "zte").lower()
     if kind == "zte":
         return ZteAdapter(cfg)
     if kind == "ubus":
         return UbusAdapter(cfg)
-    if kind == "ssh":
-        return SshAdapter(cfg)
-    if kind == "http":
-        return HttpAdapter(cfg)
-    raise AdapterError(f"未知的适配器类型：{kind}")
+    raise AdapterError(f"未知的接入方式：{kind}（只支持 zte / ubus）")
