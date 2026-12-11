@@ -23,6 +23,7 @@ from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
+import ubus_util
 from adapters import AdapterError, detect_router, get_adapter
 
 log = logging.getLogger("publicip-guard")
@@ -312,7 +313,11 @@ async def run_check(cfg: dict) -> dict:
         adapter = get_adapter(adapter_cfg)
         status = await adapter.get_status()
     except AdapterError as exc:
-        record.update(verdict="error", error=str(exc), wan4=None, wan6=None, egress4=None)
+        msg = str(exc)
+        # ubus 报 -32002 通常是 WAN 接口名写错（旁路由是 wwan），把可用接口列出来
+        if (adapter_cfg.get("type") or "").lower() == "ubus":
+            msg = await ubus_util.explain(adapter_cfg, msg)
+        record.update(verdict="error", error=msg, wan4=None, wan6=None, egress4=None)
         return record
 
     egress4 = await fetch_egress(cfg["probe_urls"], 4)
