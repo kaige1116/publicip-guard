@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import logging
 import os
 import pathlib
 import re
@@ -23,6 +24,17 @@ from fastapi.responses import FileResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 from adapters import AdapterError, detect_router, get_adapter
+
+log = logging.getLogger("publicip-guard")
+if not log.handlers:
+    # 自己挂一个 handler：uvicorn 的日志配置只管它自己那几个 logger，
+    # 不自挂的话 INFO 会被丢进 root 的兜底 handler（只放行 WARNING），
+    # 结果就是“点了按钮容器日志里什么都没有”。
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.addHandler(_h)
+    log.setLevel(logging.INFO)
+    log.propagate = False
 
 DATA_DIR = pathlib.Path(os.getenv("DATA_DIR", "./data"))
 CFG_PATH = DATA_DIR / "config.json"
@@ -247,7 +259,7 @@ def classify(wan4: str | None, wan6: str | None, egress4: str | None) -> str:
         return "no_ipv4"
     if not is_public_ipv4(wan4):
         return "cgnat"
-    if egress4 and wan4 != egress4:
+    if egress4 and egress4 != wan4:
         return "multi_nat"
     return "public"
 
@@ -473,6 +485,7 @@ async def api_status(_: str = Depends(auth)):
         "last": state.last,
         "history": state.history[-40:],
         "broken": state.broken,
+        "busy": state.busy,
         "fail_streak": state.fail_streak,
         "day_count": state.day_count,
         "max_per_day": cfg["redial"].get("max_per_day"),
@@ -536,14 +549,39 @@ async def api_test(_: str = Depends(auth)):
 
 @app.post("/api/redial")
 async def api_redial(_: str = Depends(auth)):
+    # 打一条进容器日志：页面点了没动静时，先看这条有没有出现，
+    # 有 = 后端收到了（问题在重拨逻辑），没有 = 请求根本没到后端（前端/反代/浏览器）。
+    log.info("收到手动重拨请求")
     if state.busy:
-        raise HTTPException(409, "已有重拨任务在执行")
+        raise HTTPException(409, "已有任务在执行")
     cfg = load_cfg()
     state.busy = True
     try:
         return await do_redial(cfg)
     finally:
         state.busy = False
+
+
+@app.post("/api/restart")
+async def api_restart(_: str = Depends(auth)):
+    """重启路由器。比重拨更彻底，但断网时间也长得多（约 1~2 分钟）。"""
+    log.info("收到手动重启请求")
+    if state.busy:
+        raise HTTPException(409, "已有任务在执行")
+    cfg = load_cfg()
+    ad = cfg["adapter"]
+    log.info("重启目标：%s %s（%s）", ad.get("type"), ad.get("host"), ad.get("iface"))
+    state.busy = True
+    try:
+        adapter = get_adapter(ad)
+        msg = await adapter.restart()
+    except AdapterError as exc:
+        log.warning("重启失败：%s", exc)
+        return {"ok": False, "error": str(exc)}
+    finally:
+        state.busy = False
+    log.info("重启指令已受理：%s", msg)
+    return {"ok": True, "msg": msg}
 
 
 @app.post("/api/reset-breaker")
