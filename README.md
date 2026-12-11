@@ -45,6 +45,8 @@ docker compose -f docker-compose.prod.yml up -d
 
 后续升级就两行：`pull` 拉新镜像、`up -d` 重建容器，`./data` 里的配置和熔断计数不受影响。
 
+> 国内拉取 GHCR：`ghcr.io` 直连不行时，可将镜像名换成南大镜像站前缀 `ghcr.nju.edu.cn/<用户名>/<仓库名>:latest`（实测与官方同一 digest）。注意 `https://` 开头或 `gh-proxy.com/ghcr.io/...` 都是错的：镜像引用不写协议头，gh-proxy 不代理 Registry v2 协议。
+
 ## 本地构建部署
 
 ```bash
@@ -60,31 +62,64 @@ docker compose up -d --build
 2. 点 **测试连接** —— 这一步会真的去登录路由器读一次 WAN 状态，返回失败原因会比等定时任务报错快得多
 3. 确认无误后点 **保存配置**
 
-## 针对「联通家宽 + 192.168.5.5 拨号」的上线步骤
+保存后可 F5 刷新一次：如果刚填的值还在、没被打回默认值，说明确实写进 `data/config.json` 了。
 
-配置里 `adapter.host` 已经预填 `192.168.5.5`，宿主机和它在同一个 `192.168.5.0/24` 网段，直接按下面走：
+## 针对「联通家宽 + 中兴巡天拨号」的上线步骤
 
-```bash
-# 1. 确认宿主机确实能路由到路由器（不是同网段会直接超时）
-ip route get 192.168.5.5
+先弄清到底哪台在拨号。典型家庭拓扑会有一层二级 NAT：
 
-# 2. 确认它是 OpenWrt 系固件（返回 JSON 带 ubus_rpc_session 就是）
-curl -s -X POST http://192.168.5.5/ubus -H 'Content-Type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"call","params":["00000000000000000000000000000000","session","login",{"username":"root","password":"你的密码"}]}'
-
-# 3. 起来
-docker compose up -d --build
+```
+终端 192.168.5.93 → 192.168.5.5（二级 NAT，OpenWrt）→ 192.168.5.1（巡天，PPPoE）→ 公网
 ```
 
-`ip route get` 显示 `via 192.168.5.x` 或直接 `dev eth0` 就没问题。第 2 步返回 404 说明不是 OpenWrt 系，改用 SSH 接入（先 `nc -zv 192.168.5.5 22` 确认端口），两个都不通才走自定义 HTTP。
+这种情况下终端的默认网关是 `192.168.5.5`，但**重拨必须打 `192.168.5.1`**，因为它才是 PPPoE 发起方。判断办法看路由跳数：
 
-进页面后的顺序是：**选接入方式 → 点「测试连接」→ 成功后保存配置**。测试连接会真的登录一次路由器读 WAN 状态，比等定时任务报错快得多。
+```bash
+tracert -d -h 3 223.5.5.5      # Windows
+# 1  *  *  *  Request timed out.
+# 2  192.168.5.1          ← 最后一个内网跳，就是它在拨号
+# 3  171.37.4.1           ← 已经是公网
+```
+
+确认设备身份与接口形态：
+
+```bash
+# 是谁在提供网页后台（看页面标题）
+curl -s http://192.168.5.1/ | grep -o '<title>[^<]*'
+
+# 中兴原厂固件：取登录令牌应该返回 JSON
+curl -s "http://192.168.5.1/?_type=loginsceneData&_tag=login_token_json&_=$(date +%s%3N)"
+```
+
+第一条返回 `中兴智能路由器`、第二条返回 `{"_sessionToken":"...","logintoken":"..."}`，就走 `zte` 适配器；若返回 LuCI 页面、`POST /ubus` 能返回 JSON，则是 OpenWrt 系，走 `ubus` 适配器。
 
 联通这边要注意的是：广西联通多数片区默认给真公网 IPv4，如果程序一直判成 `cgnat` 且拿到了 `100.64.x.x`，那不是重拨能解决的，属于账号被纳入了 CGNAT 池，打 10010 要求开通公网 IP 才是正路。
 
-## 三种接入方式怎么选
+## 四种接入方式怎么选
 
-### ubus（推荐）
+### 中兴原厂固件（巡天 / 天翼网关）
+
+中兴自带的「中兴智能路由器」网页不是 OpenWrt 的 LuCI，`/ubus` 和 SSH 都用不了，必须走它自己的网页接口。程序内置了 `zte` 适配器，抓的是官方前端 `app.js` 里真实调用的那几支接口：
+
+| 步骤 | 接口 | 参数 |
+| --- | --- | --- |
+| 取令牌 | `GET /?_type=loginsceneData&_tag=login_token_json` | 返回 `logintoken` |
+| 登录 | `POST /?_type=loginData&_tag=login_entry` | `Username` / `Password`=`sha256(明文密码+logintoken)` / `action=login` |
+| 读状态 | `GET /?_type=vueData&_tag=home_internetreg_lua` | 返回 XML，取 `OBJ_ETHWANCPPP_ID` 里的 `IPAddress`、`ConnStatus` |
+| 重拨 | `POST /?_type=vueData&_tag=home_internetreg_lua` | `IF_ACTION=PPPONRECONNECT` / `WAN_INST=wan1` |
+
+配置填法：
+
+- 适配器：`中兴原厂固件（巡天 / 天翼网关）`
+- 路由器地址：`192.168.5.1`（巡天默认网关，以你实际管理地址为准）
+- 端口：`80`
+- 用户名：`admin`（巡天默认；改过就填自己的）
+- 密码：**路由器管理密码的明文**，程序自己算 SHA256
+- WAN 实例：`wan1`（双 WAN 的第二条是 `wan2`）
+
+点「测试连接」能读到 WAN IP 就说明通了。若提示「登录失败」，先确认密码没被路由器锁住（连续错误 `5` 次会锁 `5` 分钟）。
+
+### ubus
 
 适用于 OpenWrt / QWRT / 大部分刷机固件。走 uhttpd 的 `/ubus` JSON-RPC 接口，不需要开 SSH，不用装任何东西。
 
@@ -104,7 +139,7 @@ ubus list | grep network.interface
 
 ### 自定义 HTTP
 
-原厂固件（中兴、华为、小米）或者光猫只能走这条。原理是你提供两个 URL：
+既没有 ubus、也不支持 zte、又不能 SSH 的设备（华为、小米、部分光猫）走这条。原理是你提供两个 URL：
 
 - **状态接口**：返回 JSON，用字段路径告诉程序从哪里取 WAN IP，比如 `data.wan.ip`
 - **重拨接口**：调一次就触发重拨的 URL，可以是 GET 也可以是 POST，能带请求体
@@ -133,7 +168,7 @@ ubus list | grep network.interface
 | `history.json` | 最近 500 条检测记录 |
 | `state.json` | 当日重拨计数、熔断状态、上次重拨时间 |
 
-删掉 `data` 目录等于恢复出厂设置。
+删掉 `data` 目录等于恢复出厂设置。配置文件里存的是路由器管理密码明文，注意目录权限，别放到公网可读的位置。
 
 ## 上手前必须知道的四件事
 
