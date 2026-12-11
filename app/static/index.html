@@ -6,7 +6,7 @@
 <title>公网IP守卫</title>
 <style>
 :root{
-  --bg:#0b0f14;--card:#121821;--line:#1e2833;--txt:#d7e2ee;--dim:#7c8b9c;
+  --card:#121821;--line:#1e2833;--txt:#d7e2ee;--dim:#7c8b9c;
   --ok:#2fd48a;--warn:#ffb020;--bad:#ff5c5c;--acc:#3b9dff;
 }
 *{box-sizing:border-box}
@@ -41,11 +41,10 @@ th{color:var(--dim);font-weight:500;font-size:12px}
 td.ip{color:#a9c4dd}
 .fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px}
 label{display:block;font-size:12px;color:var(--dim);margin-bottom:5px}
-input,select,textarea{width:100%;background:#0e141c;border:1px solid var(--line);
+input,select{width:100%;background:#0e141c;border:1px solid var(--line);
   border-radius:7px;padding:8px 10px;color:var(--txt);font-size:13px;
   font-family:ui-monospace,SFMono-Regular,Consolas,monospace;outline:none}
-input:focus,select:focus,textarea:focus{border-color:#2f4a66}
-textarea{resize:vertical;min-height:60px}
+input:focus,select:focus{border-color:#2f4a66}
 /* 勾选式选项：整行 label 里塞 checkbox，不能继承上面那条 width:100% */
 .chk{display:inline-flex;align-items:center;gap:7px;margin:0;padding:7px 13px;
   background:#0e141c;border:1px solid var(--line);border-radius:8px;
@@ -100,7 +99,7 @@ textarea{resize:vertical;min-height:60px}
     <div>
       <label>接入方式</label>
       <select id="c-type">
-        <option value="zte">中兴原厂固件（巡天 / 天翼网关）</option>
+        <option value="zte">中兴原厂固件（巡天 ZXHN）</option>
         <option value="ubus">OpenWrt / QWRT</option>
       </select>
       <div class="hint" id="type-hint"></div>
