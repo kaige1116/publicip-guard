@@ -16,6 +16,8 @@ os.environ["DATA_DIR"] = tempfile.mkdtemp()
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 import main  # noqa: E402
 
+REAL_RUN_CHECK = main.run_check   # 第 3 节会把它换成假检测，第 5 节要换回来
+
 PASS, FAIL = [], []
 
 
@@ -257,6 +259,50 @@ main.CFG_PATH.unlink()
 st = asyncio.run(main.api_status("admin"))
 check("/api/status 返回重启目标", st.get("target", {}).get("host") == "192.168.5.1",
       str(st.get("target")))
+
+print("=== 5. ubus 接口名填错时给出可用列表 ===")
+import ubus_util  # noqa: E402
+
+IFS = [
+    {"interface": "loopback", "up": True, "proto": "static"},
+    {"interface": "lan", "up": True, "proto": "static"},
+    {"interface": "wan6", "up": False, "proto": "dhcpv6"},
+    {"interface": "wwan", "up": True, "proto": "dhcp"},
+]
+hint = ubus_util.build_hint("wan", "network.interface.wan.status 失败，返回码 -32002", IFS)
+check("提示里列出设备上的接口", "loopback, lan, wan6, wwan" in hint, hint)
+check("提示里指出真正在用的拨号口", "wwan" in hint.split("拨号口是")[-1], hint)
+
+hint2 = ubus_util.build_hint("wan", "返回码 -32002", [{"interface": "lan", "up": True,
+                                                       "proto": "static"}])
+check("没有候选口时给出口语提示", "旁路由拨号口常是 wwan" in hint2, hint2)
+check("拿不到接口列表也不崩", "取不到接口列表" in ubus_util.build_hint("wan", "x", []), "")
+
+
+# 走一遍 run_check：类型是 ubus 时才做解释，其他错误原样透传
+class BoomAdapter:
+    def __init__(self, msg):
+        self.msg = msg
+
+    async def get_status(self):
+        raise main.AdapterError(self.msg)
+
+
+async def _fake_list(cfg):
+    return IFS
+
+
+ubus_util.list_interfaces = _fake_list
+main.run_check = REAL_RUN_CHECK
+main.get_adapter = lambda ad: BoomAdapter("network.interface.wan.status 失败，返回码 -32002")
+rec = asyncio.run(main.run_check({"adapter": {"type": "ubus", "host": "192.168.5.5", "iface": "wan"},
+                                  "probe_urls": [], "check_ipv6": False}))
+check("run_check 的报错带上接口列表", "设备上可选" in rec["error"], rec["error"])
+
+main.get_adapter = lambda ad: BoomAdapter("访问被拒绝")
+rec = asyncio.run(main.run_check({"adapter": {"type": "ubus", "host": "192.168.5.5", "iface": "wan"},
+                                  "probe_urls": [], "check_ipv6": False}))
+check("非 -32002 的错误不加料", rec["error"] == "访问被拒绝", rec["error"])
 
 print()
 print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
