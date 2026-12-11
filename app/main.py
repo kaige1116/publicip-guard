@@ -68,7 +68,8 @@ DEFAULT_CFG: dict[str, Any] = {
         "wecom": "",
         "on": ["redial_ok", "redial_fail", "circuit_break"],
     },
-    "retention": 500,
+    # 历史只留最近 5 条，够看最近情况又不至于让页面和 history.json 越滚越大
+    "retention": 5,
 }
 
 VERDICT_TEXT = {
@@ -135,7 +136,7 @@ class State:
                 pass
         if HIST_PATH.exists():
             try:
-                self.history = json.loads(HIST_PATH.read_text("utf-8"))[-500:]
+                self.history = json.loads(HIST_PATH.read_text("utf-8"))[-5:]
                 self.last = self.history[-1] if self.history else None
             except (ValueError, OSError):
                 self.history = []
@@ -156,7 +157,7 @@ class State:
             "utf-8",
         )
 
-    def push(self, record: dict, retention: int = 500) -> None:
+    def push(self, record: dict, retention: int = 5) -> None:
         self.history.append(record)
         self.history = self.history[-retention:]
         self.last = record
@@ -405,7 +406,7 @@ async def do_redial(cfg: dict) -> dict:
         ok = record["verdict"] == "public"
 
     state.save()
-    state.push(record, int(cfg.get("retention", 500)))
+    state.push(record, 5)  # 固定只留最近 5 条，忽略旧配置里的 retention
     return {"ok": ok, "record": record, "fail_streak": state.fail_streak, "broken": state.broken}
 
 
@@ -415,7 +416,7 @@ async def scheduler() -> None:
         try:
             if not state.busy:
                 record = await run_check(cfg)
-                state.push(record, int(cfg.get("retention", 500)))
+                state.push(record, 5)  # 固定只留最近 5 条，忽略旧配置里的 retention
                 if record["verdict"] in (cfg["redial"].get("triggers") or []):
                     reason = redial_guard(cfg, record["verdict"])
                     if reason is None:
@@ -497,7 +498,7 @@ async def api_set_config(body: dict, _: str = Depends(auth)):
 async def api_check(_: str = Depends(auth)):
     cfg = load_cfg()
     record = await run_check(cfg)
-    state.push(record, int(cfg.get("retention", 500)))
+    state.push(record, 5)  # 固定只留最近 5 条，忽略旧配置里的 retention
     return record
 
 
