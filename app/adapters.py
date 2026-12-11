@@ -184,8 +184,12 @@ class ZteAdapter:
 
     def __init__(self, cfg: dict):
         self.c = cfg
-        # 登录后拿到的会话令牌，后续 POST 要当 _sessionTOKEN 带上
+        # 登录响应里的 sess_token（失败时也会非空，不能拿来判成功）
         self._sess = ""
+        # 令牌接口返回的 _sessionToken，也就是前端拦截器里的 g_sessionTmpToken。
+        # 重拨等 POST 必须用这一颗：实测用 sess_token 会被固件忽略，
+        # 固件仍回 IF_ERRORSTR=SUCC（那是页面自带字段），但 PPPoE 完全没断。
+        self._tmp = ""
 
     @property
     def base(self) -> str:
@@ -329,8 +333,10 @@ class ZteAdapter:
                 f"中兴路由器登录失败（用户名 {user}）：{detail}。"
                 "密码要填管理后台的登录密码明文，不要填 Wi-Fi 密码"
             )
-        # 既无错误码也无错误文案，才算真登录成功；后续 POST 用这个令牌
+        # 既无错误码也无错误文案，才算真登录成功
         self._sess = sess or tmp
+        # POST 类请求（重拨）用这颗令牌，实测只有它能触发真实重拨
+        self._tmp = tmp
 
     async def _wan_xml(self, cli: httpx.AsyncClient) -> str:
         r = await self._get(cli, self.WAN_PATH)
@@ -391,7 +397,8 @@ class ZteAdapter:
                     data={
                         "IF_ACTION": "PPPONRECONNECT",
                         "WAN_INST": inst,
-                        "_sessionTOKEN": self._sess,
+                        # 必须是 _sessionToken（g_sessionTmpToken），不是 sess_token
+                        "_sessionTOKEN": self._tmp,
                     },
                 )
             except httpx.HTTPError as exc:
@@ -399,6 +406,8 @@ class ZteAdapter:
         text = r.text.lstrip()
         if text.startswith("<!") or text[:15].lower().startswith("<html"):
             raise AdapterError("重拨被拒绝：会话失效或 WAN_INST 不对（一般填 wan1）")
+        # 重要：固件对有效和无效的重拨请求都可能回 IF_ERRORSTR=SUCC（页面自带字段），
+        # 所以这里不能据此判断成功，真正的判据是重拨之后再读一次 WAN IP 有没有变。
         if "IF_ERRORSTR" in text and "SUCC" not in text.upper():
             err = _zte_val(text, "IF_ERRORSTR") or "未知错误"
             raise AdapterError(f"路由器返回重拨失败：{err}")
