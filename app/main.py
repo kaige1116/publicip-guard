@@ -22,7 +22,7 @@ from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
-from adapters import AdapterError, get_adapter
+from adapters import AdapterError, detect_router, get_adapter
 
 DATA_DIR = pathlib.Path(os.getenv("DATA_DIR", "./data"))
 CFG_PATH = DATA_DIR / "config.json"
@@ -510,6 +510,22 @@ async def api_check(_: str = Depends(auth)):
     record = await run_check(cfg)
     state.push(record, int(cfg.get("retention", 500)))
     return record
+
+
+@app.post("/api/probe")
+async def api_probe(body: dict | None = None, _: str = Depends(auth)):
+    """按地址探固件类型，供页面自动选择接入方式。不要求先保存配置。"""
+    ad = load_cfg()["adapter"]
+    payload = body or {}
+    host = payload.get("host") or ad.get("host") or ""
+    try:
+        return await detect_router(
+            host,
+            payload.get("http_port") or ad.get("http_port") or 80,
+            payload.get("ssh_port") or ad.get("ssh_port") or 22,
+        )
+    except AdapterError as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 @app.post("/api/test")
