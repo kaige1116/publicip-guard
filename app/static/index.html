@@ -1,1 +1,365 @@
-PLACEHOLDER_HTML
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>公网IP守卫</title>
+<style>
+:root{
+  --bg:#0b0f14;--card:#121821;--line:#1e2833;--txt:#d7e2ee;--dim:#7c8b9c;
+  --ok:#2fd48a;--warn:#ffb020;--bad:#ff5c5c;--acc:#3b9dff;
+}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;color:var(--txt);
+  background:radial-gradient(1100px 560px at 50% -8%,#101b28,#0b0f14 62%);
+  font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:1000px;margin:0 auto;padding:30px 18px 70px}
+h1{font-size:18px;font-weight:600;letter-spacing:.4px;margin:0}
+.sub{color:var(--dim);font-size:12px;margin:4px 0 24px}
+h2{font-size:13px;font-weight:600;color:var(--dim);letter-spacing:1px;
+  margin:30px 0 12px;text-transform:uppercase}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.card .k{color:var(--dim);font-size:12px;margin-bottom:6px}
+.card .v{font-size:15px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;word-break:break-all}
+.badge{display:inline-block;padding:3px 11px;border-radius:20px;font-size:12px;font-weight:600;margin-top:2px}
+.b-ok{background:rgba(47,212,138,.14);color:var(--ok)}
+.b-warn{background:rgba(255,176,32,.14);color:var(--warn)}
+.b-bad{background:rgba(255,92,92,.14);color:var(--bad)}
+.b-idle{background:rgba(124,139,156,.16);color:var(--dim)}
+button{background:#182231;color:var(--txt);border:1px solid var(--line);border-radius:8px;
+  padding:9px 16px;font-size:13px;cursor:pointer;transition:.15s}
+button:hover{border-color:#2d3f52;background:#1d2939}
+button.primary{background:rgba(59,157,255,.14);border-color:rgba(59,157,255,.45);color:var(--acc)}
+button.danger{background:rgba(255,92,92,.12);border-color:rgba(255,92,92,.4);color:var(--bad)}
+button:disabled{opacity:.45;cursor:not-allowed}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+table{width:100%;border-collapse:collapse;font-size:12.5px;
+  font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--dim);font-weight:500;font-size:12px}
+td.ip{color:#a9c4dd}
+.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px}
+label{display:block;font-size:12px;color:var(--dim);margin-bottom:5px}
+input,select,textarea{width:100%;background:#0e141c;border:1px solid var(--line);
+  border-radius:7px;padding:8px 10px;color:var(--txt);font-size:13px;
+  font-family:ui-monospace,SFMono-Regular,Consolas,monospace;outline:none}
+input:focus,select:focus,textarea:focus{border-color:#2f4a66}
+textarea{resize:vertical;min-height:60px}
+.hint{color:#5d6b7b;font-size:11.5px;margin-top:5px;line-height:1.5}
+.hidden{display:none!important}
+#toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%) translateY(20px);
+  background:#182231;border:1px solid var(--line);border-radius:9px;padding:10px 18px;
+  font-size:13px;opacity:0;pointer-events:none;transition:.22s;max-width:88vw;z-index:9}
+#toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+#toast.err{border-color:rgba(255,92,92,.45);color:#ffb3b3}
+.scroll{overflow-x:auto;border:1px solid var(--line);border-radius:10px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>公网 IP 守卫</h1>
+  <div class="sub">定时比对路由器 WAN 地址与真实出口 IP，非公网时自动重拨</div>
+
+  <div class="grid">
+    <div class="card"><div class="k">判定结果</div><div id="v-verdict">—</div></div>
+    <div class="card"><div class="k">WAN IPv4</div><div class="v" id="v-wan4">—</div></div>
+    <div class="card"><div class="k">真实出口 IP</div><div class="v" id="v-egress">—</div></div>
+    <div class="card"><div class="k">WAN IPv6</div><div class="v" id="v-wan6">—</div></div>
+    <div class="card"><div class="k">最近检测</div><div class="v" id="v-time">—</div></div>
+  </div>
+
+  <h2>操作</h2>
+  <div class="row">
+    <button class="primary" id="btn-check">立即检测</button>
+    <button id="btn-test">测试连接</button>
+    <button class="danger" id="btn-redial">手动重拨</button>
+    <button id="btn-reset" class="hidden">解除熔断</button>
+    <span class="hint" id="quota" style="margin:0 0 0 6px"></span>
+  </div>
+
+  <h2>最近记录</h2>
+  <div class="scroll">
+    <table>
+      <thead><tr><th>时间</th><th>WAN</th><th>出口</th><th>判定</th><th>操作</th></tr></thead>
+      <tbody id="hist"><tr><td colspan="5" style="color:#5d6b7b">暂无记录</td></tr></tbody>
+    </table>
+  </div>
+
+  <h2>路由器接入</h2>
+  <div class="fields">
+    <div>
+      <label>接入方式</label>
+      <select id="c-type">
+        <option value="zte">中兴原厂固件（巡天 / 天翼网关）</option>
+        <option value="ubus">OpenWrt ubus</option>
+        <option value="ssh">OpenWrt SSH</option>
+        <option value="http">自定义 HTTP 接口</option>
+      </select>
+      <div class="hint" id="type-hint"></div>
+    </div>
+    <div><label>路由器地址</label><input id="c-host" placeholder="192.168.5.5"></div>
+    <div><label>用户名</label><input id="c-user" placeholder="root"></div>
+    <div><label>密码</label><input id="c-pass" type="password" placeholder="留空表示无密码"></div>
+    <div><label>WAN 接口名</label><input id="c-iface" placeholder="wan"></div>
+    <div><label>HTTP 端口</label><input id="c-hport" placeholder="80"></div>
+    <div><label>SSH 端口</label><input id="c-sport" placeholder="22"></div>
+  </div>
+
+  <div id="http-block" class="hidden">
+    <h2>自定义 HTTP 接口</h2>
+    <div class="fields">
+      <div><label>状态接口 URL</label><input id="c-st-url" placeholder="https://api.ipify.org"></div>
+      <div><label>状态接口方法</label><input id="c-st-method" placeholder="GET"></div>
+      <div><label>WAN IPv4 字段路径</label><input id="c-wan-key" placeholder="data.wan.ip"></div>
+      <div><label>WAN IPv6 字段路径</label><input id="c-wan6-key" placeholder="data.wan.ip6"></div>
+      <div><label>重拨接口 URL</label><input id="c-rd-url" placeholder="http://192.168.5.5/cgi-bin/redial"></div>
+      <div><label>重拨接口方法</label><input id="c-rd-method" placeholder="POST"></div>
+      <div style="grid-column:1/-1"><label>状态接口请求体（可选）</label><textarea id="c-st-body"></textarea></div>
+      <div style="grid-column:1/-1"><label>重拨接口请求体（可选）</label><textarea id="c-rd-body"></textarea></div>
+    </div>
+  </div>
+
+  <h2>重拨策略</h2>
+  <div class="fields">
+    <div>
+      <label>自动重拨</label>
+      <select id="r-enabled"><option value="1">开启</option><option value="0">关闭</option></select>
+    </div>
+    <div>
+      <label>触发条件</label>
+      <select id="r-triggers" multiple size="4">
+        <option value="cgnat">运营商大内网</option>
+        <option value="multi_nat">多层 NAT</option>
+        <option value="down">拨号未上线</option>
+        <option value="no_ipv4">无 IPv4</option>
+      </select>
+      <div class="hint">按住 Ctrl / Cmd 多选</div>
+    </div>
+    <div><label>最小间隔（秒）</label><input id="r-gap" placeholder="1800"></div>
+    <div><label>每日上限（次）</label><input id="r-max" placeholder="6"></div>
+    <div><label>重连后等待（秒）</label><input id="r-wait" placeholder="25"></div>
+    <div><label>连续失败熔断（次）</label><input id="r-fail" placeholder="3"></div>
+    <div><label>限定时间段</label>
+      <select id="r-quiet"><option value="0">全天允许</option><option value="1">仅在指定时段</option></select>
+    </div>
+    <div><label>时段范围</label>
+      <div class="row"><input id="r-qs" placeholder="02:00" style="max-width:110px">
+      <span style="color:#5d6b7b">→</span><input id="r-qe" placeholder="06:00" style="max-width:110px"></div>
+    </div>
+    <div><label>检测周期（秒）</label><input id="c-interval" placeholder="300"></div>
+  </div>
+
+  <h2>告警推送</h2>
+  <div class="fields">
+    <div><label>通用 Webhook</label><input id="n-webhook" placeholder="https://..."></div>
+    <div><label>企业微信机器人</label><input id="n-wecom" placeholder="https://qyapi.weixin.qq.com/..."></div>
+    <div>
+      <label>推送事件</label>
+      <select id="n-on" multiple size="3">
+        <option value="redial_ok">重拨成功</option>
+        <option value="redial_fail">重拨未拿到公网</option>
+        <option value="circuit_break">触发熔断</option>
+      </select>
+    </div>
+  </div>
+
+  <div class="row" style="margin-top:26px">
+    <button class="primary" id="btn-save">保存配置</button>
+    <span class="hint" style="margin:0">保存后下一轮检测自动生效，无需重启容器</span>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const VT = {
+  public:['公网 IPv4','b-ok'], cgnat:['运营商大内网','b-bad'], multi_nat:['多层 NAT','b-warn'],
+  no_ipv4:['无 IPv4','b-warn'], down:['拨号未上线','b-bad'], error:['检测失败','b-bad']
+};
+const HINTS = {
+  zte:'中兴原厂固件：网页登录后调 PPPONRECONNECT 重新拨号。用户名一般 admin，WAN 实例填 wan1。',
+  ubus:'走 uhttpd 的 /ubus JSON-RPC，不需要 SSH。OpenWrt / QWRT 刷机固件首选。',
+  ssh:'SSH 登录后执行 ifstatus / ifup，适用于能开 SSH 的 OpenWrt 系固件。',
+  http:'万能兜底：自己指定取 WAN IP 的接口和触发重拨的接口，适用于原厂固件或光猫。'
+};
+
+let cfg = null, timer = null;
+
+function toast(msg, err){
+  const t = $('toast');
+  t.textContent = msg;
+  t.className = 'show' + (err ? ' err' : '');
+  clearTimeout(t._t);
+  t._t = setTimeout(()=> t.className = '', 3200);
+}
+
+async function api(path, opt){
+  const r = await fetch(path, Object.assign({headers:{'Content-Type':'application/json'}}, opt||{}));
+  if (!r.ok){
+    let detail = r.status;
+    try { detail = (await r.json()).detail || detail; } catch(e){}
+    throw new Error(detail);
+  }
+  return r.json();
+}
+
+function fmtTime(ts){
+  if (!ts) return '—';
+  const d = new Date(ts*1000);
+  const p = n => String(n).padStart(2,'0');
+  return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function renderStatus(s){
+  const last = s.last;
+  if (!last){
+    $('v-verdict').innerHTML = '<span class="badge b-idle">等待首次检测</span>';
+    return;
+  }
+  const [text, cls] = VT[last.verdict] || [last.verdict, 'b-idle'];
+  $('v-verdict').innerHTML = `<span class="badge ${cls}">${text}</span>`;
+  $('v-wan4').textContent = last.wan4 || '—';
+  $('v-egress').textContent = last.egress4 || '—';
+  $('v-wan6').textContent = last.wan6 || '—';
+  $('v-time').textContent = fmtTime(last.ts);
+  $('quota').textContent = `今日已重拨 ${s.day_count}/${s.max_per_day} 次`;
+  $('btn-reset').classList.toggle('hidden', !s.broken);
+
+  const rows = (s.history||[]).slice().reverse().map(h => {
+    const [t, c] = VT[h.verdict] || [h.verdict, 'b-idle'];
+    const act = h.redialed ? '已重拨' : (h.error ? String(h.error).slice(0,26) : '—');
+    return `<tr><td>${fmtTime(h.ts)}</td><td class="ip">${h.wan4||'—'}</td>`
+      + `<td class="ip">${h.egress4||'—'}</td>`
+      + `<td><span class="badge ${c}">${t}</span></td><td>${act}</td></tr>`;
+  }).join('');
+  $('hist').innerHTML = rows || '<tr><td colspan="5" style="color:#5d6b7b">暂无记录</td></tr>';
+}
+
+async function refresh(){
+  try { renderStatus(await api('/api/status')); } catch(e){ /* 静默 */ }
+}
+
+const P = {
+  type:'adapter.type', host:'adapter.host', user:'adapter.username', pass:'adapter.password',
+  iface:'adapter.iface', hport:'adapter.http_port', sport:'adapter.ssh_port',
+  'st-url':'adapter.http.status_url', 'st-method':'adapter.http.status_method',
+  'wan-key':'adapter.http.wan_key', 'wan6-key':'adapter.http.wan6_key',
+  'rd-url':'adapter.http.redial_url', 'rd-method':'adapter.http.redial_method',
+  'st-body':'adapter.http.status_body', 'rd-body':'adapter.http.redial_body',
+  interval:'interval_sec',
+  'r-enabled':'redial.enabled', 'r-triggers':'redial.triggers', 'r-gap':'redial.min_gap_sec',
+  'r-max':'redial.max_per_day', 'r-wait':'redial.wait_after_up_sec', 'r-fail':'redial.fail_limit',
+  'r-quiet':'redial.use_quiet_hours', 'r-qs':'redial.quiet_start', 'r-qe':'redial.quiet_end',
+  'n-webhook':'notify.webhook', 'n-wecom':'notify.wecom', 'n-on':'notify.on'
+};
+
+function get(obj, path){
+  return path.split('.').reduce((o,k)=> (o==null?o:o[k]), obj);
+}
+function set(obj, path, val){
+  const ks = path.split('.');
+  let cur = obj;
+  ks.slice(0,-1).forEach(k => { cur[k] = cur[k] || {}; cur = cur[k]; });
+  cur[ks[ks.length-1]] = val;
+}
+
+function fillForm(c){
+  const bools = {'r-enabled':'redial.enabled','r-quiet':'redial.use_quiet_hours'};
+  Object.entries(P).forEach(([id, path]) => {
+    const el = $(id); if (!el) return;
+    const v = get(c, path);
+    if (bools[id]) el.value = v ? '1' : '0';
+    else if (el.multiple) [...el.options].forEach(o => o.selected = (v||[]).includes(o.value));
+    else el.value = v == null ? '' : v;
+  });
+  $('http-block').classList.toggle('hidden', c.adapter.type !== 'http');
+  $('type-hint').textContent = HINTS[c.adapter.type] || '';
+}
+
+function readForm(){
+  const out = JSON.parse(JSON.stringify(cfg));
+  const bools = {'r-enabled':'redial.enabled','r-quiet':'redial.use_quiet_hours'};
+  const nums = ['c-hport','c-sport','c-interval','r-gap','r-max','r-wait','r-fail'];
+  Object.entries(P).forEach(([id, path]) => {
+    const el = $(id); if (!el) return;
+    let v;
+    if (bools[id]) v = el.value === '1';
+    else if (el.multiple) v = [...el.options].filter(o=>o.selected).map(o=>o.value);
+    else v = el.value.trim();
+    if (nums.includes(id)) v = v === '' ? get(cfg, path) : Number(v);
+    set(out, path, v);
+  });
+  return out;
+}
+
+async function boot(){
+  try {
+    cfg = await api('/api/config');
+    fillForm(cfg);
+  } catch(e){ toast('加载配置失败：' + e.message, true); }
+  await refresh();
+  if (timer) clearInterval(timer);
+  timer = setInterval(refresh, 15000);
+}
+
+$('btn-check').onclick = async e => {
+  e.target.disabled = true;
+  try { await api('/api/check', {method:'POST'}); toast('检测完成'); await refresh(); }
+  catch(err){ toast('检测失败：' + err.message, true); }
+  finally { e.target.disabled = false; }
+};
+
+$('btn-test').onclick = async e => {
+  e.target.disabled = true;
+  try {
+    const r = await api('/api/test', {method:'POST'});
+    if (r.ok){
+      const t = (VT[r.verdict]||[r.verdict])[0];
+      toast(`连接正常｜WAN ${r.status.wan4||'无'}｜出口 ${r.egress4||'未知'}｜${t}`);
+    } else {
+      toast('连接失败：' + r.error, true);
+    }
+  } catch(err){ toast('测试失败：' + err.message, true); }
+  finally { e.target.disabled = false; }
+};
+
+$('btn-redial').onclick = async e => {
+  if (!confirm('立即断开并重连 PPPoE？期间会短暂断网。')) return;
+  e.target.disabled = true;
+  toast('重拨中，请等待…');
+  try {
+    const r = await api('/api/redial', {method:'POST'});
+    toast(r.ok ? '重拨成功，已拿到公网 IP' : '重拨完成，但仍未拿到公网 IP', !r.ok);
+    await refresh();
+  } catch(err){ toast('重拨失败：' + err.message, true); }
+  finally { e.target.disabled = false; }
+};
+
+$('btn-reset').onclick = async () => {
+  try { await api('/api/reset-breaker', {method:'POST'}); toast('已解除熔断'); await refresh(); }
+  catch(e){ toast(e.message, true); }
+};
+
+$('btn-save').onclick = async e => {
+  e.target.disabled = true;
+  try {
+    const body = readForm();
+    const r = await api('/api/config', {method:'POST', body: JSON.stringify(body)});
+    cfg = r.config;
+    fillForm(cfg);
+    toast('配置已保存');
+  } catch(err){ toast('保存失败：' + err.message, true); }
+  finally { e.target.disabled = false; }
+};
+
+$('c-type').onchange = () => {
+  $('http-block').classList.toggle('hidden', $('c-type').value !== 'http');
+  $('type-hint').textContent = HINTS[$('c-type').value] || '';
+};
+
+boot();
+</script>
+</body>
+</html>
