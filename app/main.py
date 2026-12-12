@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import ipaddress
 import json
 import logging
@@ -45,6 +46,18 @@ INDEX = pathlib.Path(__file__).parent / "static" / "index.html"
 
 WEB_USER = os.getenv("WEB_USER", "admin")
 WEB_PASS = os.getenv("WEB_PASS", "admin")
+
+# 弱口令判定：没设、设成 admin、或者还留着 compose 里的示例值，都算没设防。
+# 处理方式不是拒绝启动（容器直接起不来会让人失联），而是启动日志吼一声 +
+# 页面顶部挂红条，让「admin/admin 裸奔」至少不是静默状态。
+WEAK_PASSWORDS = {"", "admin", "password", "123456", "change-me-please"}
+WEAK_AUTH = (WEB_PASS or "").strip().lower() in WEAK_PASSWORDS
+if WEAK_AUTH:
+    log.warning(
+        "WEB_PASS 仍是默认/示例口令（当前 %r）。这个页面能重启路由器，"
+        "请设置 WEB_PASS 环境变量后重启容器。",
+        "空" if not WEB_PASS else WEB_PASS,
+    )
 
 # 历史固定保留条数。原来做成配置项（retention）但代码里处处写死 5，等于死配置，删掉。
 HISTORY_KEEP = 5
@@ -91,10 +104,17 @@ VERDICT_TEXT = {
     "public": "公网 IPv4",
     "cgnat": "运营商大内网",
     "multi_nat": "多层 NAT",
+    "egress_unknown": "出口未知（回显全部失败）",
     "no_ipv4": "无 IPv4",
     "down": "拨号未上线",
     "error": "检测失败",
 }
+
+# 可触发自动重启的判定（保存时按它过滤，避免写进不存在的值后静默不生效）
+TRIGGERABLE = {"cgnat", "multi_nat", "no_ipv4", "down"}
+# 推送事件白名单：`notify.on` 里出现未知事件名时直接剔除并记日志，
+# 而不是原样留着——留着就是「配了永远不触发」，属于最难查的一类问题。
+NOTIFY_EVENTS = {"restart_ok", "restart_fail", "circuit_break"}
 
 
 # ----------------------------------------------------------------------------
@@ -103,13 +123,64 @@ VERDICT_TEXT = {
 
 
 def deep_merge(base: dict, over: dict | None) -> dict:
-    out = dict(base)
+    """递归合并，且全程深拷贝。
+
+    以前 `out = dict(base)` 只复制了最外层：嵌套的 adapter/restart 段仍与
+    DEFAULT_CFG（或入参）共用同一个 dict 对象，调用方随手 `cfg["adapter"]["host"]=x`
+    就把进程内的默认配置改掉了，后续所有 load_cfg() 都拿到被污染的值。
+    这种 bug 在重启容器后自己消失，最难复现，所以这里一律 deepcopy。
+    """
+    out = copy.deepcopy(base)
     for key, val in (over or {}).items():
         if isinstance(val, dict) and isinstance(out.get(key), dict):
             out[key] = deep_merge(out[key], val)
         else:
-            out[key] = val
+            out[key] = copy.deepcopy(val)
     return out
+
+
+def atomic_write(path: pathlib.Path, text: str) -> None:
+    """先写临时文件 + fsync，再 os.replace 原子换名。
+
+    原来直接 `path.write_text(...)`，写到一半断电/容器被 kill，文件就是半截
+    JSON，下次启动被当成「没有配置」，用户所有设置静默回默认（state.json 更糟：
+    broken=true 直接变 false，等于熔断被无声解除）。副作用：同目录会短暂出现
+    `<name>.tmp`，启动时会顺手清掉。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    # 上一份好文件留成 .bak：真遇上非法内容时还能退回，而不是全丢
+    if path.exists():
+        try:
+            os.replace(path, path.with_name(path.name + ".bak"))
+        except OSError:
+            pass
+    os.replace(tmp, path)
+    try:  # 目录项也刷一次，尽力而为（某些文件系统不支持）
+        dfd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def _read_json(path: pathlib.Path, default):
+    """读 JSON；主文件坏了就退回 .bak，都坏了才用默认值（并且要吵一声）。"""
+    for candidate in (path, path.with_name(path.name + ".bak")):
+        if not candidate.exists():
+            continue
+        try:
+            return json.loads(candidate.read_text("utf-8"))
+        except (ValueError, OSError) as exc:
+            log.error("读取 %s 失败（%s），%s", candidate.name, exc,
+                      "尝试备份" if candidate == path else "改用默认值")
+    return default
 
 
 def safe_int(val, default: int) -> int:
@@ -134,13 +205,25 @@ def _migrate(raw: dict) -> dict:
     3. retention / use_quiet_hours / wait_after_up_sec 这些删掉的死配置，清掉
     """
     old = raw.pop("redial", None)
-    if isinstance(old, dict) and "restart" not in raw:
+    if isinstance(old, dict):
+        # 以前是「restart 不在才搬」，redial 与 restart 并存时整段 redial 被 pop 丢掉。
+        # 现在改成只补 restart 里缺的键：并存时以 restart 为准，但 redial 独有的设置不丢。
+        target = raw.setdefault("restart", {})
+        if not isinstance(target, dict):
+            target = raw["restart"] = {}
         keys = ("enabled", "triggers", "min_gap_sec", "max_per_day", "fail_limit")
-        raw["restart"] = {k: old[k] for k in keys if k in old}
+        for k in keys:
+            if k in old and k not in target:
+                target[k] = old[k]
     notify = raw.get("notify")
     if isinstance(notify, dict) and isinstance(notify.get("on"), list):
         rename = {"redial_ok": "restart_ok", "redial_fail": "restart_fail"}
-        notify["on"] = [rename.get(e, e) for e in notify["on"]]
+        events = [rename.get(e, e) for e in notify["on"] if isinstance(e, str)]
+        unknown = sorted({e for e in events if e not in NOTIFY_EVENTS})
+        if unknown:
+            log.warning("配置里的推送事件 %s 不认识，已忽略（可选值：%s）",
+                        unknown, sorted(NOTIFY_EVENTS))
+        notify["on"] = [e for e in dict.fromkeys(events) if e in NOTIFY_EVENTS]
     for dead in ("retention", "use_quiet_hours", "quiet_start", "quiet_end", "wait_after_up_sec"):
         raw.pop(dead, None)
         if isinstance(raw.get("restart"), dict):
@@ -151,14 +234,10 @@ def _migrate(raw: dict) -> dict:
 def load_cfg() -> dict:
     # 必须先迁移用户存的那份、再用默认值补缺。反过来做的话，
     # deep_merge 会先把 restart 段填满默认值，_migrate 就认不出「这是老配置」了。
-    stored: dict = {}
-    if CFG_PATH.exists():
-        try:
-            stored = json.loads(CFG_PATH.read_text("utf-8"))
-        except (ValueError, OSError):
-            stored = {}
+    stored = _read_json(CFG_PATH, {})
     if not isinstance(stored, dict):
         stored = {}
+        log.error("config.json 内容不是对象，已忽略")
     return deep_merge(DEFAULT_CFG, _migrate(stored))
 
 
@@ -175,7 +254,59 @@ def restart_target(cfg: dict) -> dict:
 
 def save_cfg(cfg: dict) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    CFG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), "utf-8")
+    atomic_write(CFG_PATH, json.dumps(cfg, ensure_ascii=False, indent=2))
+
+
+def normalize_cfg(cfg: dict) -> tuple[dict, list[str]]:
+    """把配置收敛到「后端真的会用」的范围内，并返回被改动的说明。
+
+    存在的理由：页面 `min="600"` 只是输入框约束，接口/手改配置可以写 300，
+    而 restart_guard 里是 `max(600, ...)` 硬地板——结果页面显示 300、实际按 600
+    执行，谁也不解释为什么。现在保存时就钳到同一个范围，并把调整结果回给页面。
+    """
+    notes: list[str] = []
+    cfg = deep_merge(cfg, {})
+
+    def clamp(path: tuple[str, ...], low: int, high: int, label: str) -> None:
+        node = cfg
+        for key in path[:-1]:
+            if not isinstance(node.get(key), dict):
+                node[key] = {}
+            node = node[key]
+        raw = node.get(path[-1])
+        val = safe_int(raw, low)
+        fixed = min(max(val, low), high)
+        if fixed != raw:
+            node[path[-1]] = fixed
+            notes.append(f"{label} {raw} 已收敛为 {fixed}（允许 {low}~{high}）")
+
+    clamp(("interval_sec",), 60, 86400, "检测间隔")
+    clamp(("adapter", "http_port"), 1, 65535, "管理端口")
+    clamp(("restart", "min_gap_sec"), 600, 86400, "最小间隔")
+    clamp(("restart", "max_per_day"), 1, 24, "每日上限")
+    clamp(("restart", "fail_limit"), 1, 10, "熔断阈值")
+
+    rd = cfg["restart"]
+    trig = [t for t in (rd.get("triggers") or []) if t in TRIGGERABLE]
+    if trig != (rd.get("triggers") or []):
+        notes.append(f"触发条件已过滤为 {trig}（可选 {sorted(TRIGGERABLE)}）")
+    rd["triggers"] = list(dict.fromkeys(trig))
+
+    nt = cfg["notify"]
+    on = [e for e in (nt.get("on") or []) if e in NOTIFY_EVENTS]
+    if on != (nt.get("on") or []):
+        notes.append(f"推送事件已过滤为 {on}（可选 {sorted(NOTIFY_EVENTS)}）")
+    nt["on"] = list(dict.fromkeys(on))
+
+    urls = cfg.get("probe_urls")
+    if not isinstance(urls, list):
+        urls = DEFAULT_CFG["probe_urls"]
+        notes.append("回显地址不是列表，已恢复默认值")
+    cfg["probe_urls"] = [u for u in urls if isinstance(u, str) and u.startswith(("http://", "https://"))]
+    if not cfg["probe_urls"]:
+        notes.append("回显地址为空，判定会退化成「只看 WAN 段」")
+
+    return cfg, notes
 
 
 class State:
@@ -191,22 +322,17 @@ class State:
         self.load()
 
     def load(self) -> None:
-        if STATE_PATH.exists():
-            try:
-                data = json.loads(STATE_PATH.read_text("utf-8"))
-                self.last_action_ts = data.get("last_action_ts", data.get("last_redial_ts", 0.0))
-                self.day = data.get("day", "")
-                self.day_count = data.get("day_count", 0)
-                self.fail_streak = data.get("fail_streak", 0)
-                self.broken = data.get("broken", False)
-            except (ValueError, OSError):
-                pass
-        if HIST_PATH.exists():
-            try:
-                self.history = json.loads(HIST_PATH.read_text("utf-8"))[-HISTORY_KEEP:]
-                self.last = self.history[-1] if self.history else None
-            except (ValueError, OSError):
-                self.history = []
+        data = _read_json(STATE_PATH, {})
+        if isinstance(data, dict) and data:
+            self.last_action_ts = data.get("last_action_ts", data.get("last_redial_ts", 0.0))
+            self.day = data.get("day", "")
+            self.day_count = safe_int(data.get("day_count"), 0)
+            self.fail_streak = safe_int(data.get("fail_streak"), 0)
+            self.broken = bool(data.get("broken", False))
+        hist = _read_json(HIST_PATH, [])
+        if isinstance(hist, list):
+            self.history = [h for h in hist if isinstance(h, dict)][-HISTORY_KEEP:]
+            self.last = self.history[-1] if self.history else None
 
     def roll_day(self) -> None:
         """跨天把当日重启计数归零并落盘。
@@ -222,7 +348,8 @@ class State:
 
     def save(self) -> None:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        STATE_PATH.write_text(
+        atomic_write(
+            STATE_PATH,
             json.dumps(
                 {
                     "last_action_ts": self.last_action_ts,
@@ -233,7 +360,6 @@ class State:
                 },
                 ensure_ascii=False,
             ),
-            "utf-8",
         )
 
     def push(self, record: dict) -> None:
@@ -241,11 +367,9 @@ class State:
         self.history = self.history[-HISTORY_KEEP:]
         self.last = record
         try:
-            HIST_PATH.write_text(
-                json.dumps(self.history, ensure_ascii=False), "utf-8"
-            )
-        except OSError:
-            pass
+            atomic_write(HIST_PATH, json.dumps(self.history, ensure_ascii=False))
+        except OSError as exc:
+            log.warning("历史记录落盘失败：%s", exc)
 
 
 state = State()
@@ -344,7 +468,18 @@ async def fetch_egress(urls: list[str], version: int = 4) -> str | None:
     return None
 
 
-def classify(wan4: str | None, wan6: str | None, egress4: str | None) -> str:
+def classify(wan4: str | None, wan6: str | None, egress4: str | None,
+             egress_probed: bool = True) -> str:
+    """五+1 类判定。
+
+    `egress_probed=False` 表示「压根没有回显地址可问」（用户清空了 probe_urls），
+    此时只能退回「只看 WAN 段」的老判定，不再声称出口一致。
+
+    2026-12-13 修正：以前 egress4 为 None（三个回显全挂）也直接返回 public，
+    这和 README 写的「public = WAN 是公网段且与出口一致」不符，还会把
+    「光猫拨号 + 二级路由再拨」的多层 NAT 掩盖成正常公网，自动重启永不触发。
+    现在单独给出 egress_unknown，既不谎报公网，也不因此误判成故障去重启。
+    """
     # 先清洗占位地址：0.0.0.0 是「链路正在断」的意思，不是「内网地址」
     wan4 = usable_ipv4(wan4)
     egress4 = usable_ipv4(egress4)
@@ -356,6 +491,8 @@ def classify(wan4: str | None, wan6: str | None, egress4: str | None) -> str:
         return "cgnat"
     if egress4 and egress4 != wan4:
         return "multi_nat"
+    if not egress4 and egress_probed:
+        return "egress_unknown"
     return "public"
 
 
@@ -396,12 +533,15 @@ async def _check_once(cfg: dict) -> dict:
         )
         return record
 
-    egress4 = await fetch_egress(cfg["probe_urls"], 4)
+    probe_urls = [u for u in (cfg.get("probe_urls") or []) if isinstance(u, str) and u]
+    egress4 = await fetch_egress(probe_urls, 4) if probe_urls else None
     egress6 = None
     if cfg.get("check_ipv6"):
         egress6 = await fetch_egress(cfg.get("probe_v6_urls") or [], 6)
 
-    verdict = classify(status.get("wan4"), status.get("wan6"), egress4)
+    verdict = classify(status.get("wan4"), status.get("wan6"), egress4, bool(probe_urls))
+    if verdict == "egress_unknown":
+        log.warning("WAN 是公网段，但 %d 个回显地址全部失败，出口 IP 未知", len(probe_urls))
     record.update(
         verdict=verdict,
         wan4=status.get("wan4"),
@@ -533,7 +673,12 @@ async def _finish_restart(cfg: dict, started: int, msg: str) -> dict:
 
     if record["verdict"] == "public":
         state.fail_streak = 0
-        state.broken = False
+        # 熔断不再自动解除。README（和这个功能的实际意义）都写的是「需人工在页面解除」：
+        # 一次侥幸成功就自动 reset，连续失败计数永远攒不到阈值，
+        # 「重启—失败—再重启」的循环根本挡不住。
+        if state.broken:
+            record["note"] = "重启后已恢复公网判定，但熔断仍保持，需在页面点「解除熔断」"
+            log.warning("重启后恢复公网，但处于熔断状态，保持熔断（需人工解除）")
         await notify(cfg, "restart_ok", record)
         ok = True
     else:
@@ -608,8 +753,14 @@ async def scheduler() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    # 上次写到一半就挂了的话会留下 .tmp，启动时顺手清掉（原子写法的副产物）
+    for stray in DATA_DIR.glob("*.tmp"):
+        try:
+            stray.unlink()
+        except OSError:
+            pass
     if not CFG_PATH.exists():
-        save_cfg(load_cfg())
+        save_cfg(normalize_cfg(load_cfg())[0])
     task = asyncio.create_task(scheduler())
 
     def _scheduler_done(t: asyncio.Task) -> None:
@@ -663,6 +814,7 @@ async def api_status(_: str = Depends(auth)):
         "target": restart_target(cfg),
         "interval_sec": cfg.get("interval_sec"),
         "verdict_text": VERDICT_TEXT,
+        "weak_auth": WEAK_AUTH,
     }
 
 
@@ -673,9 +825,11 @@ async def api_get_config(_: str = Depends(auth)):
 
 @app.post("/api/config")
 async def api_set_config(body: dict, _: str = Depends(auth)):
-    cfg = deep_merge(load_cfg(), body)
+    cfg, notes = normalize_cfg(deep_merge(load_cfg(), body))
+    for note in notes:
+        log.info("配置已调整：%s", note)
     save_cfg(cfg)
-    return {"ok": True, "config": cfg}
+    return {"ok": True, "config": cfg, "notes": notes}
 
 
 @app.post("/api/check")
@@ -714,7 +868,8 @@ async def api_test(_: str = Depends(auth)):
         return {"ok": False, "error": str(exc)}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"驱动异常（{exc.__class__.__name__}）：{exc}"}
-    egress = await fetch_egress(cfg["probe_urls"], 4)
+    probe_urls = [u for u in (cfg.get("probe_urls") or []) if isinstance(u, str) and u]
+    egress = await fetch_egress(probe_urls, 4) if probe_urls else None
     egress6 = None
     if cfg.get("check_ipv6"):
         egress6 = await fetch_egress(cfg.get("probe_v6_urls") or [], 6)
@@ -723,7 +878,7 @@ async def api_test(_: str = Depends(auth)):
         "status": {k: status[k] for k in ("up", "wan4", "wan6")},
         "egress4": egress,
         "egress6": egress6,
-        "verdict": classify(status.get("wan4"), status.get("wan6"), egress),
+        "verdict": classify(status.get("wan4"), status.get("wan6"), egress, bool(probe_urls)),
     }
 
 
