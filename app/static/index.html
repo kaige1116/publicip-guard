@@ -74,6 +74,7 @@ input:focus,select:focus{border-color:#2f4a66}
     <div class="card"><div class="k">WAN IPv4</div><div class="v" id="v-wan4">—</div></div>
     <div class="card"><div class="k">真实出口 IP</div><div class="v" id="v-egress">—</div></div>
     <div class="card"><div class="k">WAN IPv6</div><div class="v" id="v-wan6">—</div></div>
+    <div class="card"><div class="k">真实出口 IPv6</div><div class="v" id="v-egress6">—</div></div>
     <div class="card"><div class="k">最近检测</div><div class="v" id="v-time">—</div></div>
   </div>
 
@@ -242,6 +243,8 @@ function renderStatus(s){
   $('v-wan4').textContent = last.wan4 || '—';
   $('v-egress').textContent = last.egress4 || '—';
   $('v-wan6').textContent = last.wan6 || '—';
+  // 出口 IPv6 只在 check_ipv6 打开时才探测；关掉或探测失败时留空
+  $('v-egress6').textContent = last.egress6 || '—';
   $('v-time').textContent = fmtTime(last.ts);
 
   const rows = (s.history||[]).slice().reverse().map(h => {
@@ -343,7 +346,8 @@ $('btn-test').onclick = async e => {
     const r = await api('/api/test', {method:'POST'});
     if (r.ok){
       const t = (VT[r.verdict]||[r.verdict])[0];
-      toast(`连接正常｜WAN ${r.status.wan4||'无'}｜出口 ${r.egress4||'未知'}｜${t}`);
+      toast(`连接正常｜WAN ${r.status.wan4||'无'}｜出口 ${r.egress4||'未知'}｜${t}`
+        + (r.egress6 ? `｜出口 IPv6 ${r.egress6}` : ''));
     } else {
       toast('连接失败：' + r.error, true);
     }
