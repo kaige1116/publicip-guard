@@ -13,6 +13,7 @@ services:
       WEB_USER: admin
       WEB_PASS: change-me-please
       DATA_DIR: /data
+      LOG_LEVEL: INFO        # 想看固件交互明细改成 DEBUG
     # 如果宿主机有多网卡、且 192.168.5.5 只能从指定网卡到达，取消下面注释
     # extra_hosts:
     #   - "router.local:192.168.5.5"

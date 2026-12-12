@@ -18,6 +18,7 @@ services:
       WEB_USER: ${WEB_USER:-admin}
       WEB_PASS: ${WEB_PASS:?请在 .env 里设置 WEB_PASS}
       DATA_DIR: /data
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
     healthcheck:
       test:
         - CMD
