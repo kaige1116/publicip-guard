@@ -335,6 +335,38 @@ const HINTS = {
 
 function typeLabel(t){ return t === 'ubus' ? 'OpenWrt' : '中兴'; }
 
+// 两类固件的默认接入参数。识别出类型后就用这里的值把表单摆正，
+// 不用人手填（中兴 admin/wan1，OpenWrt root/wan）。
+const DEFAULTS = {
+  zte:  {username:'admin', iface:'wan1'},
+  ubus: {username:'root',  iface:'wan'},
+};
+// 这些值视为「上一类固件的默认值」，可以安全覆盖；用户自己改成别的（如 wan2）就不动
+const STOCK = { username:['admin','root'], iface:['wan','wan1'] };
+
+function isStock(kind, val){
+  const v = String(val || '').trim().toLowerCase();
+  return !v || STOCK[kind].includes(v);
+}
+
+// 按固件类型套用默认值，只覆盖「空的 / 另一类固件的默认值」，密码永远不动
+function applyTypeDefaults(type, sug, opt){
+  const d = Object.assign({}, DEFAULTS[type] || {}, sug || {});
+  const done = [];
+  const userEl = $('c-user'), ifaceEl = $('c-iface'), portEl = $('c-hport');
+  if (d.username && isStock('username', userEl.value) && userEl.value.trim() !== d.username){
+    userEl.value = d.username; done.push('用户名 ' + d.username);
+  }
+  if (d.iface && isStock('iface', ifaceEl.value) && ifaceEl.value.trim() !== d.iface){
+    ifaceEl.value = d.iface; done.push('WAN 名 ' + d.iface);
+  }
+  if (opt && opt.port && (Number(portEl.value) || 80) !== Number(opt.port)){
+    portEl.value = opt.port; done.push('端口 ' + opt.port);
+  }
+  if (done.length) setDirty(true);
+  return done;
+}
+
 let cfg = null, timer = null, dirty = false;
 
 function toast(msg, err){
@@ -465,6 +497,9 @@ function fillForm(c){
   fillBoxes('r-triggers', get(c, 'restart.triggers'));
   fillBoxes('n-on', get(c, 'notify.on'));
   $('type-hint').textContent = HINTS[get(c, 'adapter.type')] || '';
+  // 已保存的配置若还带着「另一类固件的默认账号」（例如换成中兴后用户名仍是 root），
+  // 进页面时就摆正，不用人去改
+  applyTypeDefaults(get(c, 'adapter.type'));
 }
 
 function readForm(){
@@ -565,35 +600,23 @@ function applyProbe(r, silent){
     $('c-type').onchange();
   }
 
-  // 账号只补空值；WAN 名除了补空，还会把「上一类固件的默认值」纠正过来
-  const fillIfEmpty = (id, val) => {
-    const el = $(id);
-    if (val && !el.value.trim()) { el.value = val; return true; }
-    return false;
-  };
-  const ifaceEl = $('c-iface');
-  const wasDefaultOfOthers = ['wan', 'wan1', ''].includes(ifaceEl.value.trim().toLowerCase());
-  let ifaceChanged = fillIfEmpty('c-iface', r.suggest.iface);
-  if (r.suggest.iface && wasDefaultOfOthers && ifaceEl.value.trim() !== r.suggest.iface){
-    ifaceEl.value = r.suggest.iface;
-    ifaceChanged = true;
-  }
-  fillIfEmpty('c-user', r.suggest.username);
+  // 识别出来是哪一类固件，就把这一类的默认账号 / WAN 名 / 端口自动摆正：
+  // 以前这里只「补空值」，从 OpenWrt 换到中兴时 username 还留着 root，
+  // 表现就是「IP 能识别成中兴，但用户名不跟着变」。
+  const applied = applyTypeDefaults(r.type, r.suggest, {port: r.http_port});
 
   const conf = r.confidence >= 90 ? '高' : (r.confidence >= 70 ? '中' : '低');
   setChip(r.confidence >= 90 ? 'ok' : 'warn',
     `${typeLabel(r.type)} · 置信度${conf}${r.title ? ' · 标题「' + r.title + '」' : ''}`);
-  const extra = [];
-  if (r.http_port && Number($('c-hport').value) !== r.http_port) extra.push(`端口按 ${r.http_port} 识别`);
-  if (ifaceChanged) extra.push(`WAN 名已填 ${r.suggest.iface}`);
-  if (r.suggest.username) extra.push(`常用账号 ${r.suggest.username}`);
+  const extra = applied.slice();
+  if (r.suggest.password_note && !$('c-pass').value) extra.push('密码请按「' + r.suggest.password_note + '」填');
   setProbeHint(`已识别为「${r.label}」${extra.length ? '（' + extra.join('，') + '）' : ''}`, 'ok');
 
   // 识别成功就顺手落盘：后端重启读的是已保存配置，
   // 以前「选 OpenWrt 却重启了主路由」就是这一步缺失造成的。
-  // 自动探测时只在「类型和已保存的不一样」时写，避免每次刷新页面都动配置文件。
+  // 自动探测时只在「类型、账号、WAN 名有变化」时写，避免每次刷新页面都动配置文件。
   const savedType = get(cfg || {}, 'adapter.type');
-  if (!silent || savedType !== r.type) autoSave();
+  if (!silent || savedType !== r.type || applied.length) autoSave();
 }
 
 async function autoSave(){
@@ -749,7 +772,9 @@ $('c-type').onchange = () => {
   } else {
     manualType = true;
     if (detected) $('btn-apply-type').classList.remove('hidden');
-    setChip('idle', `手动指定：${typeLabel(t)}`);
+    // 手动换类型也把默认账号摆正（admin <-> root、wan1 <-> wan），免得切完类型还带着上一类的账号
+    const applied = applyTypeDefaults(t);
+    setChip('idle', `手动指定：${typeLabel(t)}${applied.length ? '（已填 ' + applied.join('，') + '）' : ''}`);
   }
 };
 
