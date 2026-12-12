@@ -112,8 +112,11 @@ check("0.0.0.0 + v6 -> down（无 v4 才是 no_ipv4）",
       main.classify("0.0.0.0", "2408::1", "1.2.3.4") == "no_ipv4",
       main.classify("0.0.0.0", "2408::1", "1.2.3.4"))
 check("出口是 0.0.0.0 时忽略它，不误判 multi_nat",
-      main.classify("171.36.228.154", None, "0.0.0.0") == "public",
+      main.classify("171.36.228.154", None, "0.0.0.0") == "egress_unknown",
       main.classify("171.36.228.154", None, "0.0.0.0"))
+check("没配回显地址时退回只看 WAN 段（不谎报出口未知）",
+      main.classify("171.36.228.154", None, None, False) == "public",
+      main.classify("171.36.228.154", None, None, False))
 check("169.254 链路本地不作为 WAN", main.usable_ipv4("169.254.1.1") is None)
 check("正常公网地址原样返回", main.usable_ipv4("171.36.228.154") == "171.36.228.154")
 check("ubus pick_ipv4 跳过 0.0.0.0", openwrt.pick_ipv4([{"address": "0.0.0.0"}]) is None)
