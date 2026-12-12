@@ -55,6 +55,13 @@ h2.sec{font-size:12px;font-weight:600;color:var(--dim);letter-spacing:1.2px;
 .span-all{grid-column:1/-1}
 .field.wmax{max-width:280px}
 
+/* 弱口令提醒条：和卡片同一套边框语言，但要一眼看见 */
+.alert{margin-top:14px;padding:11px 14px;border-radius:10px;font-size:12.5px;line-height:1.65;
+  background:rgba(255,92,92,.09);border:1px solid rgba(255,92,92,.35);color:#ffc2c2}
+.alert b{color:#ff9b9b}
+.alert code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;
+  background:rgba(255,255,255,.06);padding:1px 5px;border-radius:4px;font-size:12px}
+
 input,select{width:100%;background:var(--card2);border:1px solid var(--line);
   border-radius:8px;padding:9px 11px;color:var(--txt);font-size:13px;
   font-family:ui-monospace,SFMono-Regular,Consolas,monospace;outline:none;transition:border-color .15s}
@@ -160,6 +167,11 @@ td.ip{color:#a9c4dd}
       <div class="sub">定时比对路由器 WAN 地址与真实出口 IP，非公网时自动重启路由器</div>
     </div>
     <div class="pill" id="target-pill">重启目标：<b id="target">—</b></div>
+  </div>
+
+  <div class="alert hidden" id="auth-warn">
+    <b>当前口令仍是默认值</b>，这个页面能重启路由器，请设置环境变量 <code>WEB_PASS</code>
+    后重启容器（<code>docker compose</code> 里已写成 <code>change-me-please</code>，也别照搬）。
   </div>
 
   <h2 class="sec">当前状态</h2>
@@ -275,7 +287,7 @@ td.ip{color:#a9c4dd}
     <div class="f narrow" style="margin-top:14px">
       <div class="field"><label>最小间隔（秒）</label>
         <input id="r-gap" type="number" min="600" step="300" placeholder="3600">
-        <div class="hint">两次重启之间的硬间隔</div></div>
+        <div class="hint">两次重启之间的硬间隔，低于 600 秒会被服务端提到 600</div></div>
       <div class="field"><label>每日上限（次）</label>
         <input id="r-max" type="number" min="1" max="24" placeholder="6"></div>
       <div class="field"><label>连续失败熔断（次）</label>
@@ -304,6 +316,7 @@ td.ip{color:#a9c4dd}
       </div>
     </div>
   </div>
+
 </div>
 
 <div id="toast"></div>
@@ -312,6 +325,7 @@ td.ip{color:#a9c4dd}
 const $ = id => document.getElementById(id);
 const VT = {
   public:['公网 IPv4','b-ok'], cgnat:['运营商大内网','b-bad'], multi_nat:['多层 NAT','b-warn'],
+  egress_unknown:['出口未知','b-warn'],
   no_ipv4:['无 IPv4','b-warn'], down:['拨号未上线','b-bad'], error:['检测失败','b-bad']
 };
 const HINTS = {
@@ -358,6 +372,7 @@ function fmtTime(ts){
 function renderStatus(s){
   $('quota').textContent = `今日已重启 ${s.day_count || 0}/${s.max_per_day || 0} 次`;
   $('btn-reset').classList.toggle('hidden', !s.broken);
+  $('auth-warn').classList.toggle('hidden', !s.weak_auth);
   $('target').textContent = s.target
     ? `${typeLabel(s.target.type)} ${s.target.host}:${s.target.port}${s.target.iface ? ' · ' + s.target.iface : ''}`
     : '—';
@@ -371,7 +386,14 @@ function renderStatus(s){
   // 检测失败时把原因直接摆出来，不然只能去历史表里找
   const why = last.verdict === 'error' && last.error
     ? `<div class="hint warn" style="margin-top:5px;color:var(--warn)">${esc(last.error)}</div>` : '';
-  $('v-verdict').innerHTML = `<span class="badge ${cls}">${text}</span>${why}`;
+  // 出口未知 / 熔断保持 这类「不是故障但需要知道」的说明，也贴在判定下面
+  const notes = [];
+  if (last.verdict === 'egress_unknown')
+    notes.push('回显地址全部失败，无法确认出口是否等于 WAN；不算故障，也不会触发自动重启');
+  if (last.note) notes.push(String(last.note));
+  const note = notes.length
+    ? `<div class="hint" style="margin-top:5px;color:var(--dim);line-height:1.55">${esc(notes.join('；'))}</div>` : '';
+  $('v-verdict').innerHTML = `<span class="badge ${cls}">${text}</span>${why}${note}`;
   $('v-wan4').textContent = last.wan4 || '—';
   $('v-egress').textContent = last.egress4 || '—';
   $('v-wan6').textContent = last.wan6 || '—';
@@ -483,6 +505,8 @@ async function saveForm(){
   cfg = r.config;
   fillForm(cfg);
   setDirty(false);
+  // 后端会把越界值收敛到有效范围（比如最小间隔 <600 被提到 600），必须说出来
+  if (r.notes && r.notes.length) toast('已保存，但有调整：' + r.notes.join('；'));
   return cfg;
 }
 
