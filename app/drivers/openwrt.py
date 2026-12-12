@@ -45,6 +45,10 @@ def pick_ipv4(addrs: Any) -> str | None:
         except ValueError:
             continue
         if ip.version == 4:
+            # 0.0.0.0 / 169.254 这类占位地址代表「接口还没拿到地址」，
+            # 当有效地址返回会让上层把它判成 cgnat 并触发重启
+            if ip.is_unspecified or ip.is_link_local or ip.is_loopback or ip.is_multicast:
+                continue
             return str(ip)
     return None
 
@@ -95,7 +99,15 @@ class UbusAdapter:
             raise AdapterError("ubus 返回的不是 JSON，可能不是 OpenWrt 固件") from exc
         if not res or res[0] != 0:
             raise AdapterError("ubus 登录失败：检查用户名密码，或确认 rpcd 已启用")
-        return res[1]["ubus_rpc_session"]
+        # 回包结构不对时给一句人话，别让 KeyError 冒到 /api/test 变成 500，
+        # 更不能让它把 /api/restart 的 busy 锁留在 True 上
+        body = res[1] if len(res) > 1 else None
+        sid = body.get("ubus_rpc_session") if isinstance(body, dict) else None
+        if not sid:
+            raise AdapterError(
+                "ubus 登录回包里没有 ubus_rpc_session：rpcd 未正常启用，或固件改版"
+            )
+        return str(sid)
 
     async def _call(self, sid: str, obj: str, method: str, args: dict | None = None) -> Any:
         payload = {
@@ -104,13 +116,20 @@ class UbusAdapter:
             "method": "call",
             "params": [sid, obj, method, args or {}],
         }
-        async with httpx.AsyncClient(timeout=15) as cli:
-            r = await cli.post(self.url, json=payload)
-            r.raise_for_status()
-            res = r.json().get("result")
-        if not res or res[0] != 0:
-            code = res[0] if res else "?"
-            raise AdapterError(f"{obj}.{method} 失败，返回码 {code}")
+        try:
+            async with httpx.AsyncClient(timeout=15) as cli:
+                r = await cli.post(self.url, json=payload)
+                r.raise_for_status()
+                data = r.json()
+        except httpx.HTTPError as exc:
+            raise AdapterError(f"调用 {obj}.{method} 时连接失败：{exc}") from exc
+        except ValueError as exc:
+            raise AdapterError(f"调用 {obj}.{method} 时返回的不是 JSON") from exc
+        res = data.get("result") if isinstance(data, dict) else None
+        if not isinstance(res, list) or not res:
+            raise AdapterError(f"{obj}.{method} 的回包结构不认识：{str(data)[:120]}")
+        if res[0] != 0:
+            raise AdapterError(f"{obj}.{method} 失败，返回码 {res[0]}")
         return res[1] if len(res) > 1 else None
 
     async def get_status(self) -> dict:
