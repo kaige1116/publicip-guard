@@ -10,6 +10,7 @@ import hashlib
 import html
 import ipaddress
 import logging
+import os
 import re
 import time
 from typing import Any
@@ -21,6 +22,22 @@ from .base import AdapterError, DriverDefinition
 log = logging.getLogger("publicip-guard.drivers.zte")
 
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+
+# 登录时 _sessionTOKEN 的几种携带方式。不同固件对 CSRF 的实现差别很大：
+#   body   —— 令牌只放 POST 表单里（巡天 E2631 实测可用，默认先试这个）
+#   warm   —— 先 GET 首页拿到会话 cookie 与 CSRF seed，再取令牌并登录（浏览器的真实顺序）
+#   cookie —— 令牌同时放 Cookie 与表单，并把 logintoken 回填进 Frm_Logintoken
+#   query  —— 令牌拼在查询串上（老固件如此；新固件按 _type/_tag 严格路由，可能 404）
+# 命中一次就按 host:port 记住，后续检测不再逐个试错。
+LOGIN_MODES = ("body", "warm", "cookie", "query")
+_LOGIN_MODE_CACHE: dict[str, str] = {}
+
+
+def _mask(val: str, keep: int = 4) -> str:
+    """日志里只露令牌的头几位。令牌本身没有敏感性，但没必要整串刷屏。"""
+    if not val:
+        return "空"
+    return f"{val[:keep]}…(len={len(val)})" if len(val) > keep else f"{val}(len={len(val)})"
 
 
 def _zte_block(text: str, tag: str) -> str | None:
@@ -196,11 +213,20 @@ class ZteAdapter:
         return f"http://{host}" if port == 80 else f"http://{host}:{port}"
 
     def _client(self) -> httpx.AsyncClient:
+        # trust_env=False：不读 HTTP_PROXY / ALL_PROXY 等环境变量。
+        # 容器里若挂了代理变量，对 192.168.5.1 的请求会被塞进代理，回来的是代理的
+        # 登录页或错误页，固件那边看到的是另一条连接——表现就是「页面过期 / CSRF 校验失败」。
+        proxied = [k for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "all_proxy")
+                   if os.getenv(k)]
+        if proxied:
+            log.info("检测到代理环境变量 %s，访问路由器时已忽略（trust_env=False）", proxied)
         return httpx.AsyncClient(
             timeout=15,
             follow_redirects=True,
+            trust_env=False,
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                "Accept": "application/json, text/javascript, */*; q=0.01",
                 # 巡天固件对登录 POST 做 CSRF 校验：缺 Referer / Origin 会回「页面过期」
                 "Referer": self.origin + "/",
                 "Origin": self.origin,
@@ -413,8 +439,27 @@ class ZteAdapter:
         except Exception:  # noqa: BLE001 登出失败不应该影响主流程
             pass
 
-    async def _login_once(self, cli: httpx.AsyncClient, user: str, raw_pwd: str):
+    async def _login_warmup(self, cli: httpx.AsyncClient) -> None:
+        """先 GET 一次首页。
+
+        真浏览器打开后台的顺序是：GET / -> 首页 HTML（Set-Cookie 下发会话）-> 取令牌 -> POST 登录。
+        有些固件的 CSRF 校验对象是「首页那条会话」，跳过首页直接取令牌就会回 e_csrf_check_fail。
+        这里只作兜底手段使用（body 方式失败后才走），失败不影响后续。
+        """
+        try:
+            r = await cli.get(self.base + "/")
+            log.info("登录预热：GET %s/ -> HTTP %s，当前 cookie %d 个",
+                     self.base, r.status_code, len(cli.cookies))
+        except httpx.HTTPError as exc:
+            log.warning("登录预热失败（忽略，继续按原方式登录）：%s", exc)
+
+    async def _login_once(
+        self, cli: httpx.AsyncClient, user: str, raw_pwd: str, mode: str = "body"
+    ):
         """取令牌 + 提交一次登录，返回 (错误码, 锁定秒数, 错误文案, sess_token, tmp, 响应, JSON)。"""
+        if mode == "warm":
+            await self._login_warmup(cli)
+
         r = await self._get(cli, self.TOKEN_PATH)
         try:
             info = r.json() or {}
@@ -425,30 +470,47 @@ class ZteAdapter:
             ) from exc
         token = str(info.get("logintoken") or "")
         tmp = str(info.get("_sessionToken") or "")
+        log.info("取登录令牌（mode=%s）：HTTP %s，logintoken=%s，_sessionToken=%s",
+                 mode, r.status_code, _mask(token), _mask(tmp))
         if not token:
             raise AdapterError(
                 "取登录令牌失败：响应里没有 logintoken，可能不是中兴固件或固件已改版"
             )
 
         pwd = hashlib.sha256((raw_pwd + token).encode()).hexdigest()
-        resp = await cli.post(
-            self.base + self.LOGIN_PATH,
-            data={
-                "Username": user,
-                "Password": pwd,
-                "action": "login",
-                "Frm_Logintoken": "",
-                "captchaCode": "",
-                # 官方前端给所有 POST 追加的字段，缺了会被判「页面过期」
-                "_sessionTOKEN": tmp,
-            },
-        )
+        data = {
+            "Username": user,
+            "Password": pwd,
+            "action": "login",
+            # cookie / query 方式下把登录令牌也回填上：部分固件要求两者成对出现
+            "Frm_Logintoken": token if mode in ("cookie", "query") else "",
+            "captchaCode": "",
+            # 官方前端给所有 POST 追加的字段，缺了会被判「页面过期」
+            "_sessionTOKEN": tmp,
+        }
+        url = self.base + self.LOGIN_PATH
+        cookies = None
+        if mode == "cookie":
+            cookies = {"_sessionTOKEN": tmp}
+        elif mode == "query":
+            # 老固件把令牌只放在查询串上；新固件按 _type/_tag 严格路由，这里可能回 404，
+            # 404 会在下面的日志里直接看到，属于「这条路走不通」而不是新问题。
+            url = f"{url}&_sessionTOKEN={tmp}"
+
+        resp = await cli.post(url, data=data, cookies=cookies)
         err, wait, msg, sess = self._login_result(resp)
         try:
-            data = resp.json()
+            payload = resp.json()
         except ValueError:
-            data = None
-        return err, wait, msg, sess, tmp, resp, data
+            payload = None
+        log.info(
+            "登录提交（mode=%s）：HTTP %s，loginErrType=%r，loginErrMsg=%r，lockingTime=%s",
+            mode, resp.status_code, err, msg, wait,
+        )
+        if err or not self._login_ok(payload):
+            # 失败时把固件原话留在日志里，界面上只显示一句人话
+            log.warning("登录未通过（mode=%s）：%s", mode, " ".join(resp.text.split())[:300])
+        return err, wait, msg, sess, tmp, resp, payload
 
     async def _login(self, cli: httpx.AsyncClient) -> None:
         """登录。请求体末尾必须带 _sessionTOKEN，否则固件判「页面过期」。
@@ -462,56 +524,72 @@ class ZteAdapter:
 
         拦截器那段原文是：`t+="_sessionTOKEN="+g_sessionTmpToken`，
         对所有 POST 都生效，不只是登录。
+
+        2026-12-13：加「多形态回退」。不同固件版本对 CSRF 的判定对象不一样，
+        只按 body 一种方式送令牌时，换一台机器就可能一直回 e_csrf_check_fail
+        （界面上是「中兴路由器拒绝了这次登录」）。现在按 LOGIN_MODES 依次试，
+        成功的那种记在 _LOGIN_MODE_CACHE 里，后续检测不再重复试错。
         """
         user = self.c.get("username") or "admin"
         raw_pwd = self.c.get("password") or ""
         if not raw_pwd:
             raise AdapterError("还没填路由器管理密码（填管理后台的登录密码明文）")
 
-        last = None
-        # 固件偶尔会吐一个谁也没见过的 loginErrType，那多半是它自己的 web 服务抽风
-        # 而不是我们的参数错。这种情况换新令牌重试，并把原始响应打进日志便于定位。
-        for attempt in (1, 2, 3):
-            err, wait, msg, sess, tmp, resp, data = await self._login_once(cli, user, raw_pwd)
-            last = (err, wait, msg, sess, tmp, resp, data)
+        key = f"{self.c.get('host')}:{self.c.get('http_port') or 80}"
+        cached = _LOGIN_MODE_CACHE.get(key)
+        modes = ([cached] if cached else []) + [m for m in LOGIN_MODES if m != cached]
+        if cached:
+            log.info("沿用上次成功的登录方式 %s（%s），其余方式仅在失败时回退", cached, key)
+
+        last: tuple | None = None
+        for mode in modes:
+            err, wait, msg, sess, tmp, resp, data = await self._login_once(cli, user, raw_pwd, mode)
+            last = (mode, err, wait, msg, sess, tmp, resp, data)
 
             if self._login_ok(data):
                 self._sess = sess or tmp
                 # 登录那一步用的令牌，仅作为写令牌的退化兜底
                 self._tmp = tmp
+                if _LOGIN_MODE_CACHE.get(key) != mode:
+                    _LOGIN_MODE_CACHE[key] = mode
+                    log.info("登录方式定为 %s（%s），后续沿用", mode, key)
                 # 会话数满时会话是「待抢占」状态，这里顺手抢掉，否则后面读 WAN 会被拒
                 await self._ensure_session(cli)
                 return
 
-            if err == "e_csrf_check_fail":
-                raise AdapterError(
-                    "中兴路由器拒绝了这次登录（页面过期 / CSRF 校验失败）："
-                    "请求头或会话令牌没带上，可先用浏览器登录一次确认后台能进"
-                )
             if err == "e_login_locked_tips" or wait > 0:
                 raise AdapterError(
                     f"中兴路由器因连续登录失败被临时锁定，需等待约 {wait or 60} 秒；"
                     "锁定期间任何登录都会失败，请稍后再点检查"
                 )
-            if err in self.KNOWN_LOGIN_ERR:
-                break
-            log.warning(
-                "巡天登录返回未预期结果（第 %s 次）：loginErrType=%s loginErrMsg=%s 原始响应=%s",
-                attempt, err, msg, resp.text[:400],
-            )
-            if attempt < 3:
-                await asyncio.sleep(2)
+            if err == "e_invalid_user_pwd":
+                # 账号密码错的话换多少种令牌带法都没用，直接停手，别再撞锁定
+                raw = " ".join(resp.text.split())[:200]
+                raise AdapterError(
+                    f"中兴路由器登录失败（用户名 {user}）：用户名或密码不对，"
+                    f"固件原文：{msg or err}（{raw}）。"
+                    "密码要填管理后台的登录密码明文，不要填 Wi-Fi 密码"
+                )
+            if err == "e_csrf_check_fail":
+                log.warning("登录被 CSRF 校验拒绝（mode=%s），换下一种令牌携带方式", mode)
+                continue
+            # 没见过/非 JSON 的响应：也可能只是这个方式不对，继续试下一种
+            log.warning("登录返回未预期结果（mode=%s），继续尝试其它方式", mode)
 
-        err, wait, msg, sess, tmp, resp, data = last
-        detail = msg or err or "未知错误"
-        extra = ""
-        if err not in self.KNOWN_LOGIN_ERR:
-            # 把固件原话带出来，否则界面上只剩一个 e_xxx，等于没信息
-            raw = re.sub(r"\s+", " ", resp.text)[:200]
-            extra = f"（固件原始响应：{raw}）"
+        mode, err, wait, msg, sess, tmp, resp, data = last
+        raw = " ".join(resp.text.split())[:200]
+        if err in ("", "e_csrf_check_fail"):
+            raise AdapterError(
+                f"中兴路由器拒绝了这次登录（CSRF 校验失败 / 页面过期）："
+                f"已依次试过 {len(modes)} 种令牌携带方式（{'、'.join(modes)}）都被拒。"
+                f"最后一种（{mode}）固件原文：{msg or raw or err}。"
+                "常见原因是固件要求先有浏览器会话：先在浏览器里登录一次后台，再回来点检测；"
+                "若仍不行，把容器日志等级设为 LOG_LEVEL=DEBUG 后重试，日志里会有每一步的请求与回包"
+            )
         raise AdapterError(
-            f"中兴路由器登录失败（用户名 {user}）：{detail}{extra}。"
-            "密码要填管理后台的登录密码明文，不要填 Wi-Fi 密码"
+            f"中兴路由器登录失败（用户名 {user}）：{msg or err or '未知错误'}"
+            + ("" if err in self.KNOWN_LOGIN_ERR else f"（固件原始响应：{raw}）")
+            + "。密码要填管理后台的登录密码明文，不要填 Wi-Fi 密码"
         )
 
     async def _wan_xml(self, cli: httpx.AsyncClient) -> str:
@@ -529,6 +607,7 @@ class ZteAdapter:
                 # 巡天对同时登录的会话数有上限，不登出的话每轮检测都占一个名额，
                 # 攒够了就回 e_exceed_max_user_preempt（登录直接被拒）
                 await self._logout(cli)
+        log.info("读到 WAN 状态：%d 字节", len(text))
         block, inst = "", ""
         for tag in ("OBJ_ETHWANCPPP_ID", "OBJ_ETHWANCIP_ID"):
             found = _zte_block(text, tag)
@@ -565,6 +644,8 @@ class ZteAdapter:
         params = _zte_params(block)
         wan4 = _usable_ipv4(_zte_get(block, params, "IPAddress") or _zte_any_ipv4(text))
         conn = _zte_get(block, params, "ConnStatus")
+        log.info("重启目标 %s:%s 登录成功，WAN 块 %s，IP=%s，ConnStatus=%s",
+                 self.c.get("host"), self.c.get("http_port") or 80, inst, wan4 or "空", conn or "空")
         # 巡天 IPv6 在 PPP 块里叫 Gua1（不是 GUA），另有 Pd 是下发的 PD 前缀
         wan6 = _first_global_ipv6(
             _zte_get(block, params, "Gua1"),
@@ -704,6 +785,7 @@ class ZteAdapter:
         async with self._client() as cli:
             await self._login(cli)
             try:
+                log.info("下发重启：POST %s（令牌已换为 sessionTmpToken）", self.RESTART_PATH)
                 r = await cli.post(
                     self.base + self.RESTART_PATH,
                     data={"IF_ACTION": "Restart", "_sessionTOKEN": self._write_token},
