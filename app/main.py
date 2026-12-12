@@ -715,10 +715,14 @@ async def api_test(_: str = Depends(auth)):
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"驱动异常（{exc.__class__.__name__}）：{exc}"}
     egress = await fetch_egress(cfg["probe_urls"], 4)
+    egress6 = None
+    if cfg.get("check_ipv6"):
+        egress6 = await fetch_egress(cfg.get("probe_v6_urls") or [], 6)
     return {
         "ok": True,
         "status": {k: status[k] for k in ("up", "wan4", "wan6")},
         "egress4": egress,
+        "egress6": egress6,
         "verdict": classify(status.get("wan4"), status.get("wan6"), egress),
     }
 
