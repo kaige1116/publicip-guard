@@ -112,6 +112,19 @@ def deep_merge(base: dict, over: dict | None) -> dict:
     return out
 
 
+def safe_int(val, default: int) -> int:
+    """把配置里的数字转成 int，坏值（None / "" / "abc"）一律退回默认值。
+
+    这个函数存在的唯一原因：配置文件是「人可以手改、API 可以写」的，
+    里面出现 null 时 int(None) 会把闸门和调度器一并炸掉（见 2026-12-12 复盘），
+    而这两处都在异常被吞掉的位置，现场只会看到一条莫名其妙的「检测失败」。
+    """
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def _migrate(raw: dict) -> dict:
     """旧配置升上来时做一次字段搬迁，否则用户原来的设置会静默失效。
 
@@ -195,6 +208,18 @@ class State:
             except (ValueError, OSError):
                 self.history = []
 
+    def roll_day(self) -> None:
+        """跨天把当日重启计数归零并落盘。
+
+        以前这段逻辑只写在 restart_guard / _issue_restart 里，也就是「必须先命中
+        一次触发条件」才会归零；第二天一整天没出事，页面就会一直挂着昨天累计的
+        「今日已重启 5/6 次」。现在 /api/status 也会先调一次。
+        """
+        today = time.strftime("%Y-%m-%d")
+        if self.day != today:
+            self.day, self.day_count = today, 0
+            self.save()
+
     def save(self) -> None:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         STATE_PATH.write_text(
@@ -229,6 +254,31 @@ state = State()
 # ----------------------------------------------------------------------------
 # 检测逻辑
 # ----------------------------------------------------------------------------
+
+
+def usable_ipv4(ip: str | None) -> str | None:
+    """只认「能代表一条在用线路」的 IPv4；0.0.0.0 这类占位地址返回 None。
+
+    PPPoE 断链的一瞬间固件会把 IPAddress 写成 0.0.0.0，它过得了 is_public_ipv4
+    的语法检查（是合法 IPv4），于是被判成 cgnat 而不是 down —— 结果就是
+    「本来正在重连，却被当成大内网去重启路由器」。所以判定前先做这一步清洗。
+    """
+    if not ip:
+        return None
+    try:
+        addr = ipaddress.ip_address(str(ip).strip())
+    except ValueError:
+        return None
+    if addr.version != 4:
+        return None
+    if (
+        addr.is_unspecified    # 0.0.0.0
+        or addr.is_loopback    # 127.0.0.0/8
+        or addr.is_link_local  # 169.254.0.0/16
+        or addr.is_multicast
+    ):
+        return None
+    return str(addr)
 
 
 def is_public_ipv4(ip: str) -> bool:
@@ -295,6 +345,9 @@ async def fetch_egress(urls: list[str], version: int = 4) -> str | None:
 
 
 def classify(wan4: str | None, wan6: str | None, egress4: str | None) -> str:
+    # 先清洗占位地址：0.0.0.0 是「链路正在断」的意思，不是「内网地址」
+    wan4 = usable_ipv4(wan4)
+    egress4 = usable_ipv4(egress4)
     if not wan4 and not wan6:
         return "down"
     if not wan4:
@@ -306,7 +359,18 @@ def classify(wan4: str | None, wan6: str | None, egress4: str | None) -> str:
     return "public"
 
 
+# 同一时刻只允许一次检测：中兴同时登录的会话数有上限，
+# 定时任务和你手点「立即检测」撞在一起时，两路同时登录会互相抢占、双双失败。
+CHECK_LOCK = asyncio.Lock()
+
+
 async def run_check(cfg: dict) -> dict:
+    """检测入口（串行化）。真正的逻辑在 _check_once。"""
+    async with CHECK_LOCK:
+        return await _check_once(cfg)
+
+
+async def _check_once(cfg: dict) -> dict:
     adapter_cfg = cfg["adapter"]
     record: dict[str, Any] = {"ts": int(time.time())}
     try:
@@ -318,6 +382,18 @@ async def run_check(cfg: dict) -> dict:
         if (adapter_cfg.get("type") or "").lower() == "ubus":
             msg = await ubus_util.explain(adapter_cfg, msg)
         record.update(verdict="error", error=msg, wan4=None, wan6=None, egress4=None)
+        return record
+    except Exception as exc:  # noqa: BLE001
+        # 驱动里冒出来的裸异常（KeyError / TypeError / 解析异常）也要变成一条
+        # 可读的 error 记录，不能让它穿透到调度器或 HTTP 处理里
+        log.exception("检测时驱动抛出未预期异常")
+        record.update(
+            verdict="error",
+            error=f"驱动异常（{exc.__class__.__name__}）：{exc}",
+            wan4=None,
+            wan6=None,
+            egress4=None,
+        )
         return record
 
     egress4 = await fetch_egress(cfg["probe_urls"], 4)
@@ -342,6 +418,23 @@ async def run_check(cfg: dict) -> dict:
 # ----------------------------------------------------------------------------
 
 
+def _hook_payload(url: str, event: str, record: dict, text: str) -> dict:
+    """按 webhook 域名挑报文格式。
+
+    飞书要 msg_type/content，钉钉要 msgtype/text.content，企业微信要 msgtype/text.content，
+    其余按自定义 JSON 发。以前一律发 {event, record, text}，除了企业微信之外
+    贴哪个地址都不会有消息，而发送失败又被 except: pass 吞掉，等于静默失效。
+    """
+    low = (url or "").lower()
+    if "open.feishu.cn" in low or "larksuite" in low:
+        return {"msg_type": "text", "content": {"text": text}}
+    if "dingtalk" in low:
+        return {"msgtype": "text", "text": {"content": text}}
+    if "qyapi.weixin" in low:
+        return {"msgtype": "text", "text": {"content": text}}
+    return {"event": event, "record": record, "text": text}
+
+
 async def notify(cfg: dict, event: str, record: dict) -> None:
     conf = cfg.get("notify") or {}
     if event not in (conf.get("on") or []):
@@ -356,19 +449,18 @@ async def notify(cfg: dict, event: str, record: dict) -> None:
     if record.get("error"):
         text += f"\n错误：{record['error']}"
 
-    hooks = []
-    if conf.get("webhook"):
-        hooks.append((conf["webhook"], {"event": event, "record": record, "text": text}))
-    if conf.get("wecom"):
-        hooks.append(
-            (conf["wecom"], {"msgtype": "text", "text": {"content": text}})
-        )
+    urls = [u for u in (conf.get("webhook"), conf.get("wecom")) if u]
+    if not urls:
+        return
     async with httpx.AsyncClient(timeout=8) as cli:
-        for url, payload in hooks:
+        for url in urls:
             try:
-                await cli.post(url, json=payload)
-            except Exception:
-                pass
+                r = await cli.post(url, json=_hook_payload(url, event, record, text))
+                if r.status_code >= 300:
+                    # 把失败写进日志：告警通道坏了必须能被发现，不能静默
+                    log.warning("推送失败 %s -> HTTP %s：%s", event, r.status_code, r.text[:200])
+            except Exception as exc:  # noqa: BLE001
+                log.warning("推送失败 %s -> %s：%s", event, url, exc)
 
 
 # ----------------------------------------------------------------------------
@@ -387,16 +479,15 @@ def restart_guard(cfg: dict, verdict: str) -> str | None:
         return f"当前判定 {verdict} 不在触发列表内"
 
     now = time.time()
-    gap = max(600, int(rd.get("min_gap_sec", 3600)))
+    gap = max(600, safe_int(rd.get("min_gap_sec"), 3600))
     if now - state.last_action_ts < gap:
         left = int(gap - (now - state.last_action_ts))
         return f"距上次重启不足最小间隔，还需 {left}s"
 
-    today = time.strftime("%Y-%m-%d")
-    if state.day != today:
-        state.day, state.day_count = today, 0
-    if state.day_count >= int(rd.get("max_per_day", 6)):
-        return f"今日重启已达上限 {rd.get('max_per_day')} 次"
+    state.roll_day()
+    max_per_day = safe_int(rd.get("max_per_day"), 6)
+    if state.day_count >= max_per_day:
+        return f"今日重启已达上限 {max_per_day} 次"
     return None
 
 
@@ -420,9 +511,7 @@ async def _issue_restart(cfg: dict, count: bool) -> tuple[int, str]:
     # 否则定时器下一轮看到还是内网就立刻再重启一次，等于连着重启两遍。
     state.last_action_ts = time.time()
     if count:
-        today = time.strftime("%Y-%m-%d")
-        if state.day != today:
-            state.day, state.day_count = today, 0
+        state.roll_day()
         state.day_count += 1
     state.save()
     return started, msg
@@ -430,7 +519,7 @@ async def _issue_restart(cfg: dict, count: bool) -> tuple[int, str]:
 
 async def _finish_restart(cfg: dict, started: int, msg: str) -> dict:
     """等设备回来 → 复检 → 通知 → 落历史。断网期间网页这边照旧能刷新。"""
-    limit = int(cfg["restart"].get("fail_limit", 3))
+    limit = max(1, safe_int(cfg["restart"].get("fail_limit"), 3))
     record = await wait_device_back(cfg)
     if record is None:
         record = {
@@ -463,7 +552,7 @@ async def _finish_restart(cfg: dict, started: int, msg: str) -> dict:
 
 async def do_restart(cfg: dict) -> dict:
     """自动策略用：下发 + 等恢复走完整一轮（调度器本来就是后台跑，不怕慢）。"""
-    limit = int(cfg["restart"].get("fail_limit", 3))
+    limit = max(1, safe_int(cfg["restart"].get("fail_limit"), 3))
     try:
         started, msg = await _issue_restart(cfg, count=True)
     except AdapterError as exc:
@@ -483,23 +572,33 @@ async def do_restart(cfg: dict) -> dict:
 
 async def scheduler() -> None:
     while True:
-        cfg = load_cfg()
+        delay = 300
         try:
+            cfg = load_cfg()
+            delay = max(60, safe_int(cfg.get("interval_sec"), 300))
             if not state.busy:
                 record = await run_check(cfg)
                 state.push(record)
                 if record["verdict"] in (cfg["restart"].get("triggers") or []):
                     reason = restart_guard(cfg, record["verdict"])
                     if reason is None:
-                        log.info("判定 %s，开始自动重启：%s", record["verdict"], reason or "通过闸门")
+                        log.info("判定 %s，开始自动重启", record["verdict"])
                         state.busy = True
                         try:
                             await do_restart(cfg)
                         finally:
                             state.busy = False
         except Exception as exc:  # 调度器不允许被单次异常打死
-            state.push({"ts": int(time.time()), "verdict": "error", "error": str(exc)})
-        await asyncio.sleep(max(60, int(cfg.get("interval_sec", 300))))
+            # 注意：sleep 也必须在 try 之内。以前 int(interval_sec) 写在 try 外面，
+            # 配置里出现 null 时协程会直接退出，而 create_task 没人管返回值，
+            # 结果是「日志无异常、健康检查照绿、实际再也不检测」。
+            log.exception("调度器本轮异常（已跳过，下一轮继续）：%s", exc)
+            try:
+                state.push({"ts": int(time.time()), "verdict": "error",
+                            "error": f"调度器异常：{exc.__class__.__name__}: {exc}"})
+            except Exception:  # noqa: BLE001 落盘失败不能再抛
+                pass
+        await asyncio.sleep(delay)
 
 
 # ----------------------------------------------------------------------------
@@ -512,6 +611,16 @@ async def lifespan(_: FastAPI):
     if not CFG_PATH.exists():
         save_cfg(load_cfg())
     task = asyncio.create_task(scheduler())
+
+    def _scheduler_done(t: asyncio.Task) -> None:
+        """调度器是 create_task 出来的，死了没人知道——这里至少要吼一声。"""
+        if t.cancelled():
+            return
+        exc = t.exception()
+        if exc is not None:
+            log.error("调度器协程意外退出：%r", exc)
+
+    task.add_done_callback(_scheduler_done)
     try:
         yield
     finally:
@@ -541,14 +650,15 @@ async def index(_: str = Depends(auth)):
 @app.get("/api/status")
 async def api_status(_: str = Depends(auth)):
     cfg = load_cfg()
+    state.roll_day()   # 跨天先把「今日已重启」归零，否则页面会挂着昨天的数字
     return {
         "last": state.last,
-        "history": state.history[-40:],
+        "history": state.history[-HISTORY_KEEP:],
         "broken": state.broken,
         "busy": state.busy,
         "fail_streak": state.fail_streak,
         "day_count": state.day_count,
-        "max_per_day": cfg["restart"].get("max_per_day"),
+        "max_per_day": safe_int(cfg["restart"].get("max_per_day"), 6),
         "last_action_ts": int(state.last_action_ts),
         "target": restart_target(cfg),
         "interval_sec": cfg.get("interval_sec"),
@@ -602,6 +712,8 @@ async def api_test(_: str = Depends(auth)):
         status = await adapter.get_status()
     except AdapterError as exc:
         return {"ok": False, "error": str(exc)}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"驱动异常（{exc.__class__.__name__}）：{exc}"}
     egress = await fetch_egress(cfg["probe_urls"], 4)
     return {
         "ok": True,
@@ -650,6 +762,13 @@ async def api_restart(_: str = Depends(auth)):
         state.busy = False
         log.warning("重启失败（目标 %s %s）：%s", tgt["type"], tgt["host"], exc)
         return {"ok": False, "error": str(exc), "target": tgt}
+    except Exception as exc:  # noqa: BLE001
+        # 任何非 AdapterError 的异常都必须在这里接住并放开 busy，
+        # 否则锁会永远停在 True，之后所有检测/重启都回 409，只能重启容器。
+        state.busy = False
+        log.exception("重启请求异常（目标 %s %s）", tgt["type"], tgt["host"])
+        return {"ok": False, "error": f"重启请求异常（{exc.__class__.__name__}）：{exc}",
+                "target": tgt}
     log.info("重启指令已受理（目标 %s %s）：%s", tgt["type"], tgt["host"], msg)
     # 立刻返回，别让浏览器干等 1~2 分钟（反代多半先超时）。
     # 等设备回来的事交给后台任务，页面靠轮询 /api/status 里 busy 转 false 得知结果。
