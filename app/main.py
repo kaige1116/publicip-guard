@@ -14,29 +14,71 @@ import os
 import pathlib
 import re
 import secrets
+import sys
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 import ubus_util
 from adapters import AdapterError, detect_router, get_adapter
 
+LOG_LEVEL = (os.getenv("LOG_LEVEL") or "INFO").strip().upper()
+
+
+def setup_logging() -> None:
+    """把所有日志汇到一条 stdio 流里，保证 `docker logs` / 1Panel 日志页能看到全部。
+
+    之前只给 "publicip-guard" 这个 logger 单独挂了 handler，结果是：
+      - 驱动层（publicip-guard.drivers.*）靠上下级关系还能出来；
+      - httpx / uvicorn 自己的 logger 各自为政，跟程序日志格式不一致、还漏；
+      - 日志等级写死 INFO，出问题时想看细节没法调。
+    现在统一挂到 root 上，uvicorn 那几个 logger 也改成向 root 传播，
+    等级用 LOG_LEVEL 环境变量控制（DEBUG 时连每个 HTTP 请求都打出来）。
+    """
+    level = getattr(logging, LOG_LEVEL, logging.INFO)
+    fmt = logging.Formatter("%(asctime)s %(levelname)-7s [%(name)s] %(message)s")
+
+    root = logging.getLogger()
+    for handler in list(root.handlers):
+        if getattr(handler, "_pig_handler", False):
+            root.removeHandler(handler)
+    handler = logging.StreamHandler(sys.stdout)   # stdout 不带缓冲，docker logs 实时可见
+    handler.setFormatter(fmt)
+    handler._pig_handler = True                    # type: ignore[attr-defined]
+    root.addHandler(handler)
+    root.setLevel(level)
+
+    # 本项目自己的 logger 全交给 root 统一输出，别两边各打一份
+    app_log = logging.getLogger("publicip-guard")
+    for handler in list(app_log.handlers):
+        app_log.removeHandler(handler)
+    app_log.setLevel(level)
+    app_log.propagate = True
+
+    # uvicorn 默认给自己的 logger 挂 handler 且不传播；清掉后并入 root 的格式
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        lg = logging.getLogger(name)
+        lg.handlers = []
+        lg.propagate = True
+        lg.setLevel(level)
+    # uvicorn.access 的格式和下面 access_log 中间件重复（同一请求会打两行），
+    # 关掉它，统一由中间件那行输出「方法 路径 -> 状态码（耗时，来源 IP）」
+    logging.getLogger("uvicorn.access").disabled = True
+
+    # 这两个在 DEBUG 下能打出每一次 HTTP 请求，排查固件交互很有用；平时压到 WARNING 免得刷屏
+    noisy = logging.DEBUG if level <= logging.DEBUG else logging.WARNING
+    for name in ("httpx", "httpcore", "asyncio", "multipart"):
+        logging.getLogger(name).setLevel(noisy)
+
+
+setup_logging()
 log = logging.getLogger("publicip-guard")
-if not log.handlers:
-    # 自己挂一个 handler：uvicorn 的日志配置只管它自己那几个 logger，
-    # 不自挂的话 INFO 会被丢进 root 的兜底 handler（只放行 WARNING），
-    # 结果就是“点了按钮容器日志里什么都没有”。
-    _h = logging.StreamHandler()
-    _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    log.addHandler(_h)
-    log.setLevel(logging.INFO)
-    log.propagate = False
 
 DATA_DIR = pathlib.Path(os.getenv("DATA_DIR", "./data"))
 CFG_PATH = DATA_DIR / "config.json"
@@ -724,6 +766,14 @@ async def scheduler() -> None:
             if not state.busy:
                 record = await run_check(cfg)
                 state.push(record)
+                # 每轮结果都进日志：出问题时不用翻页面历史，直接 docker logs 就能对上时间线
+                log.info(
+                    "检测结果：判定=%s WAN=%s 出口=%s%s",
+                    VERDICT_TEXT.get(record.get("verdict", ""), record.get("verdict")),
+                    record.get("wan4") or "空",
+                    record.get("egress4") or "空",
+                    f" 错误={record['error']}" if record.get("error") else "",
+                )
                 if record["verdict"] in (cfg["restart"].get("triggers") or []):
                     reason = restart_guard(cfg, record["verdict"])
                     if reason is None:
@@ -733,6 +783,9 @@ async def scheduler() -> None:
                             await do_restart(cfg)
                         finally:
                             state.busy = False
+                    else:
+                        log.info("判定 %s 命中触发条件，但闸门拒绝自动重启：%s",
+                                 record["verdict"], reason)
         except Exception as exc:  # 调度器不允许被单次异常打死
             # 注意：sleep 也必须在 try 之内。以前 int(interval_sec) 写在 try 外面，
             # 配置里出现 null 时协程会直接退出，而 create_task 没人管返回值，
@@ -761,6 +814,17 @@ async def lifespan(_: FastAPI):
             pass
     if not CFG_PATH.exists():
         save_cfg(normalize_cfg(load_cfg())[0])
+    cfg = load_cfg()
+    tgt = restart_target(cfg)
+    # 启动横幅：容器日志第一屏就能确认「到底连哪台、多久检测一次、口令有没有设」
+    log.info(
+        "启动完成：日志等级=%s 数据目录=%s 检测间隔=%ss 重启目标=%s %s:%s(iface=%s) "
+        "自动重启=%s 触发=%s 弱口令=%s",
+        LOG_LEVEL, DATA_DIR, cfg.get("interval_sec"), tgt["type"], tgt["host"], tgt["port"],
+        tgt["iface"] or "-", "开" if cfg["restart"].get("enabled") else "关",
+        cfg["restart"].get("triggers"), "是" if WEAK_AUTH else "否",
+    )
+    log.info("调度器已启动：启动即做一轮检测，之后每 %ss 一轮", safe_int(cfg.get("interval_sec"), 300))
     task = asyncio.create_task(scheduler())
 
     def _scheduler_done(t: asyncio.Task) -> None:
@@ -780,6 +844,31 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="公网IP守卫", docs_url=None, redoc_url=None, lifespan=lifespan)
 security = HTTPBasic()
+
+
+@app.middleware("http")
+async def access_log(request: Request, call_next):
+    """每个请求一行日志（含状态码与耗时），1Panel / docker logs 能看到完整访问轨迹。
+
+    /api/status 会被页面每 15 秒轮询一次，INFO 级别下太吵，压到 DEBUG；
+    其余请求（配置保存、检测、重启）一律 INFO，方便事后对时间线。
+    """
+    start = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        log.exception("请求处理异常：%s %s", request.method, request.url.path)
+        raise
+    cost_ms = (time.perf_counter() - start) * 1000
+    path = request.url.path
+    quiet = path == "/api/status"
+    client = request.client.host if request.client else "-"
+    log.log(
+        logging.DEBUG if quiet else logging.INFO,
+        "%s %s -> %s（%.0f ms，%s）",
+        request.method, path, response.status_code, cost_ms, client,
+    )
+    return response
 
 
 def auth(cred: HTTPBasicCredentials = Depends(security)) -> str:
@@ -829,6 +918,18 @@ async def api_set_config(body: dict, _: str = Depends(auth)):
     for note in notes:
         log.info("配置已调整：%s", note)
     save_cfg(cfg)
+    tgt = restart_target(cfg)
+    ad = cfg.get("adapter") or {}
+    # 口令只报「有没有填」，绝不把密码写进日志
+    log.info(
+        "配置已保存：接入=%s %s:%s(iface=%s) 用户名=%s 密码=%s 检测间隔=%ss "
+        "自动重启=%s 触发=%s 最小间隔=%ss 每日上限=%s 熔断阈值=%s",
+        tgt["type"], tgt["host"], tgt["port"], tgt["iface"] or "-",
+        ad.get("username") or "-", "已填" if ad.get("password") else "空",
+        cfg.get("interval_sec"), "开" if cfg["restart"].get("enabled") else "关",
+        cfg["restart"].get("triggers"), cfg["restart"].get("min_gap_sec"),
+        cfg["restart"].get("max_per_day"), cfg["restart"].get("fail_limit"),
+    )
     return {"ok": True, "config": cfg, "notes": notes}
 
 
@@ -849,13 +950,19 @@ async def api_probe(body: dict | None = None, _: str = Depends(auth)):
     ad = load_cfg()["adapter"]
     payload = body or {}
     host = payload.get("host") or ad.get("host") or ""
+    port = payload.get("http_port") or ad.get("http_port") or 80
+    log.info("开始识别固件类型：%s:%s", host, port)
     try:
-        return await detect_router(
-            host,
-            payload.get("http_port") or ad.get("http_port") or 80,
-        )
+        result = await detect_router(host, port)
     except AdapterError as exc:
+        log.warning("识别失败 %s:%s：%s", host, port, exc)
         return {"ok": False, "error": str(exc)}
+    log.info(
+        "识别结果：%s:%s -> %s（置信度 %s，标题「%s」，依据 %s）",
+        host, port, result.get("type"), result.get("confidence"),
+        result.get("title") or "", result.get("evidence") or [],
+    )
+    return result
 
 
 @app.post("/api/test")
