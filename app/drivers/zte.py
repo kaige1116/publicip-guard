@@ -68,6 +68,24 @@ def _zte_get(block: str, params: dict, *names: str) -> str:
     return ""
 
 
+def _usable_ipv4(ip: str | None) -> str | None:
+    """只认真正在用的 IPv4；0.0.0.0（PPP 刚断）与 169.254（没拿到地址）返回 None。
+
+    不清洗的话，「拨号断开」会被上层判成「运营商大内网」并触发自动重启。
+    """
+    if not ip:
+        return None
+    try:
+        addr = ipaddress.ip_address(str(ip).strip())
+    except ValueError:
+        return None
+    if addr.version != 4:
+        return None
+    if addr.is_unspecified or addr.is_link_local or addr.is_loopback or addr.is_multicast:
+        return None
+    return str(addr)
+
+
 def _first_global_ipv6(*values: str) -> str | None:
     """从若干候选字符串里挑第一个全球 IPv6（跳过 ::、fe80:: 这类）。"""
     for val in values:
@@ -490,7 +508,7 @@ class ZteAdapter:
                 break
         if not block:
             # 兜底：整篇里直接找 IPAddress，避免标签带属性/结构变化时把「空」当成没拨号
-            fallback_ip = _zte_any_ipv4(text)
+            fallback_ip = _usable_ipv4(_zte_any_ipv4(text))
             if fallback_ip:
                 return {
                     "up": True,
@@ -516,7 +534,7 @@ class ZteAdapter:
             )
 
         params = _zte_params(block)
-        wan4 = _zte_get(block, params, "IPAddress") or _zte_any_ipv4(text) or None
+        wan4 = _usable_ipv4(_zte_get(block, params, "IPAddress") or _zte_any_ipv4(text))
         conn = _zte_get(block, params, "ConnStatus")
         # 巡天 IPv6 在 PPP 块里叫 Gua1（不是 GUA），另有 Pd 是下发的 PD 前缀
         wan6 = _first_global_ipv6(
@@ -618,6 +636,15 @@ class ZteAdapter:
         if not self._looks_like_xml(text):
             return None
         ip = _zte_any_ipv4(text) or ""
+        # 0.0.0.0（PPP 刚断）/ 169.254（没拿到地址）不能当成「换到新 IP 了」，
+        # 否则重拨在第 3 秒就宣布成功，而链路其实还断着
+        if ip:
+            try:
+                addr = ipaddress.ip_address(ip)
+                if addr.is_unspecified or addr.is_link_local or addr.is_loopback:
+                    ip = ""
+            except ValueError:
+                ip = ""
         m = re.search(
             r"<ParaName>\s*UpTime\s*</ParaName>\s*<ParaValue>\s*(\d+)\s*</ParaValue>", text
         )
