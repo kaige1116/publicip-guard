@@ -6,89 +6,180 @@
 <title>公网IP守卫</title>
 <style>
 :root{
-  --card:#121821;--line:#1e2833;--txt:#d7e2ee;--dim:#7c8b9c;
+  /* 让原生表单控件（复选框、数字输入框）跟着走暗色，不然勾选框是刺眼的白块 */
+  color-scheme:dark;
+  --card:#121821;--card2:#0e141c;--line:#1e2833;--line2:#2d3f52;
+  --txt:#d7e2ee;--dim:#7c8b9c;--dim2:#5d6b7b;
   --ok:#2fd48a;--warn:#ffb020;--bad:#ff5c5c;--acc:#3b9dff;
 }
 *{box-sizing:border-box}
-body{margin:0;min-height:100vh;color:var(--txt);
+body{margin:0;min-height:100vh;overflow-x:hidden;color:var(--txt);
   background:radial-gradient(1100px 560px at 50% -8%,#101b28,#0b0f14 62%);
   font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
-.wrap{max-width:1000px;margin:0 auto;padding:30px 18px 70px}
-h1{font-size:18px;font-weight:600;letter-spacing:.4px;margin:0}
-.sub{color:var(--dim);font-size:12px;margin:4px 0 24px}
-h2{font-size:13px;font-weight:600;color:var(--dim);letter-spacing:1px;
-  margin:30px 0 12px;text-transform:uppercase}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:12px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
-.card .k{color:var(--dim);font-size:12px;margin-bottom:6px}
-.card .v{font-size:15px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;word-break:break-all}
-.badge{display:inline-block;padding:3px 11px;border-radius:20px;font-size:12px;font-weight:600;margin-top:2px}
+.wrap{max-width:1040px;margin:0 auto;padding:26px 16px 40px}
+
+/* ---------- 头部 ---------- */
+.top{display:flex;justify-content:space-between;align-items:flex-end;gap:14px;flex-wrap:wrap;
+  padding-bottom:18px;border-bottom:1px solid var(--line)}
+.top h1{font-size:18px;font-weight:600;letter-spacing:.4px;margin:0}
+.top .sub{color:var(--dim);font-size:12px;margin:5px 0 0}
+.pill{display:inline-flex;align-items:center;gap:8px;padding:7px 13px;border-radius:999px;
+  background:var(--card2);border:1px solid var(--line);font-size:12px;color:var(--dim);
+  font-family:ui-monospace,SFMono-Regular,Consolas,monospace;white-space:nowrap}
+.pill b{color:var(--txt);font-weight:600}
+
+/* ---------- 区块 ---------- */
+h2.sec{font-size:12px;font-weight:600;color:var(--dim);letter-spacing:1.2px;
+  text-transform:uppercase;margin:26px 0 10px}
+.grid>*{min-width:0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:10px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:11px;padding:13px 15px}
+.card .k{color:var(--dim);font-size:12px;margin-bottom:5px}
+.card .v{font-size:14.5px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;
+  word-break:break-all;line-height:1.45}
+
+.grp{background:var(--card);border:1px solid var(--line);border-radius:12px;
+  padding:16px 18px 18px;margin-bottom:12px}
+.grp-h{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  margin-bottom:14px}
+.grp-h h3{font-size:14px;font-weight:600;margin:0;letter-spacing:.3px}
+.grp-h .desc{color:var(--dim2);font-size:11.8px;margin:0}
+
+.f{display:grid;gap:14px 16px;grid-template-columns:repeat(auto-fit,minmax(230px,1fr))}
+.f.wide{grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
+.f.narrow{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+.field label{display:block;font-size:12px;color:var(--dim);margin-bottom:5px}
+.field .hint{color:var(--dim2);font-size:11.5px;margin-top:5px;line-height:1.5}
+.field .hint.ok{color:var(--ok)}
+.field .hint.warn{color:var(--warn)}
+.span-all{grid-column:1/-1}
+.field.wmax{max-width:280px}
+
+input,select{width:100%;background:var(--card2);border:1px solid var(--line);
+  border-radius:8px;padding:9px 11px;color:var(--txt);font-size:13px;
+  font-family:ui-monospace,SFMono-Regular,Consolas,monospace;outline:none;transition:border-color .15s}
+input:hover,select:hover{border-color:var(--line2)}
+input:focus,select:focus{border-color:#2f4a66;box-shadow:0 0 0 3px rgba(59,157,255,.08)}
+select{font-family:inherit}
+input::placeholder{color:#43505e}
+
+/* 地址 + 端口 + 识别按钮 一行 */
+.addr{display:flex;gap:8px;align-items:stretch}
+.addr input.host{flex:1 1 auto;min-width:0}
+.addr input.port{flex:0 0 88px}
+.addr button{flex:0 0 auto;white-space:nowrap}
+
+.chip{display:inline-flex;align-items:center;gap:7px;padding:4px 11px;border-radius:999px;
+  font-size:11.8px;line-height:1.5;border:1px solid transparent;max-width:100%}
+.chip .dot{width:6px;height:6px;border-radius:50%;flex:0 0 auto}
+.chip.ok{background:rgba(47,212,138,.12);color:var(--ok);border-color:rgba(47,212,138,.3)}
+.chip.ok .dot{background:var(--ok)}
+.chip.warn{background:rgba(255,176,32,.12);color:var(--warn);border-color:rgba(255,176,32,.3)}
+.chip.warn .dot{background:var(--warn)}
+.chip.idle{background:rgba(124,139,156,.12);color:var(--dim);border-color:rgba(124,139,156,.25)}
+.chip.idle .dot{background:var(--dim)}
+.chip .spin{width:9px;height:9px;border-radius:50%;border:1.5px solid var(--dim);
+  border-top-color:transparent;animation:sp .7s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+
+button{background:#182231;color:var(--txt);border:1px solid var(--line);border-radius:8px;
+  padding:9px 16px;font-size:13px;cursor:pointer;transition:.15s}
+button:hover:not(:disabled){border-color:var(--line2);background:#1d2939}
+button.primary{background:rgba(59,157,255,.14);border-color:rgba(59,157,255,.45);color:var(--acc)}
+button.danger{background:rgba(255,92,92,.12);border-color:rgba(255,92,92,.4);color:var(--bad)}
+button.link{background:none;border:none;padding:0;color:var(--acc);font-size:11.8px;
+  text-decoration:underline;text-underline-offset:2px}
+button:disabled{opacity:.45;cursor:not-allowed}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+
+/* 勾选块 */
+.checks{display:flex;gap:9px;flex-wrap:wrap}
+.chk{display:inline-flex;align-items:center;gap:8px;padding:8px 13px;
+  background:var(--card2);border:1px solid var(--line);border-radius:9px;
+  color:var(--txt);font-size:12.5px;cursor:pointer;user-select:none;transition:.15s}
+.chk:hover{border-color:var(--line2)}
+.chk input{width:auto;margin:0;accent-color:var(--acc);cursor:pointer}
+.chk.on{border-color:rgba(59,157,255,.5);background:rgba(59,157,255,.1)}
+/* 单个开关（自动重启总开关）单独一行，和勾选组区分开 */
+.switch{display:flex;align-items:center;justify-content:space-between;gap:14px;
+  padding:11px 14px;background:var(--card2);border:1px solid var(--line);border-radius:9px}
+.switch > div{min-width:0}
+.switch .chk{flex:0 0 auto;white-space:nowrap}
+.switch .t{font-size:13px}
+.switch .d{color:var(--dim2);font-size:11.5px;margin-top:2px}
+.switch.on{border-color:rgba(59,157,255,.45);background:rgba(59,157,255,.09)}
+
+.badge{display:inline-block;padding:3px 11px;border-radius:999px;font-size:12px;font-weight:600}
 .b-ok{background:rgba(47,212,138,.14);color:var(--ok)}
 .b-warn{background:rgba(255,176,32,.14);color:var(--warn)}
 .b-bad{background:rgba(255,92,92,.14);color:var(--bad)}
 .b-idle{background:rgba(124,139,156,.16);color:var(--dim)}
-button{background:#182231;color:var(--txt);border:1px solid var(--line);border-radius:8px;
-  padding:9px 16px;font-size:13px;cursor:pointer;transition:.15s}
-button:hover{border-color:#2d3f52;background:#1d2939}
-button.primary{background:rgba(59,157,255,.14);border-color:rgba(59,157,255,.45);color:var(--acc)}
-button.danger{background:rgba(255,92,92,.12);border-color:rgba(255,92,92,.4);color:var(--bad)}
-button:disabled{opacity:.45;cursor:not-allowed}
-.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+
 table{width:100%;border-collapse:collapse;font-size:12.5px;
   font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
-th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+th,td{text-align:left;padding:9px 11px;border-bottom:1px solid var(--line);white-space:nowrap}
 th{color:var(--dim);font-weight:500;font-size:12px}
+tr:last-child td{border-bottom:none}
 td.ip{color:#a9c4dd}
-.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px}
-label{display:block;font-size:12px;color:var(--dim);margin-bottom:5px}
-input,select{width:100%;background:#0e141c;border:1px solid var(--line);
-  border-radius:7px;padding:8px 10px;color:var(--txt);font-size:13px;
-  font-family:ui-monospace,SFMono-Regular,Consolas,monospace;outline:none}
-input:focus,select:focus{border-color:#2f4a66}
-/* 勾选式选项：整行 label 里塞 checkbox，不能继承上面那条 width:100% */
-.chk{display:inline-flex;align-items:center;gap:7px;margin:0;padding:7px 13px;
-  background:#0e141c;border:1px solid var(--line);border-radius:8px;
-  color:var(--txt);font-size:12.5px;cursor:pointer;user-select:none}
-.chk:hover{border-color:#2d3f52}
-.chk input{width:auto;margin:0;accent-color:var(--acc);cursor:pointer}
-.chk.on{border-color:rgba(59,157,255,.5);background:rgba(59,157,255,.1)}
-.hint{color:#5d6b7b;font-size:11.5px;margin-top:5px;line-height:1.5}
-.hint.ok{color:var(--ok)}
-.hint.warn{color:var(--warn)}
-.hidden{display:none!important}
-#toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%) translateY(20px);
-  background:#182231;border:1px solid var(--line);border-radius:9px;padding:10px 18px;
-  font-size:13px;opacity:0;pointer-events:none;transition:.22s;max-width:88vw;z-index:9}
+.scroll{max-width:100%;border:1px solid var(--line);border-radius:11px;overflow-x:auto;background:var(--card)}
+
+/* 底部保存条 */
+.savebar{position:sticky;bottom:0;margin-top:16px;padding:12px 16px;border-radius:12px;
+  background:rgba(18,24,33,.94);border:1px solid var(--line);backdrop-filter:blur(8px);
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.savebar .state{font-size:12px;color:var(--dim2)}
+.savebar .state.dirty{color:var(--warn)}
+
+#toast{position:fixed;left:50%;bottom:82px;transform:translateX(-50%) translateY(16px);
+  background:#182231;border:1px solid var(--line);border-radius:10px;padding:11px 18px;
+  font-size:13px;opacity:0;pointer-events:none;transition:.22s;max-width:88vw;z-index:9;
+  box-shadow:0 10px 30px rgba(0,0,0,.45)}
 #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 #toast.err{border-color:rgba(255,92,92,.45);color:#ffb3b3}
-.scroll{overflow-x:auto;border:1px solid var(--line);border-radius:10px}
+.hidden{display:none!important}
+
+@media (max-width:640px){
+  .wrap{padding:20px 12px 32px}
+  .grid{grid-template-columns:1fr 1fr}
+  .addr{flex-wrap:wrap}
+  .addr input.port{flex:1 1 100%}
+  .grp{padding:14px 14px 16px}
+  .f,.f.wide,.f.narrow{grid-template-columns:1fr}
+  .top{align-items:flex-start}
+}
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>公网 IP 守卫</h1>
-  <div class="sub">定时比对路由器 WAN 地址与真实出口 IP，非公网时自动重启路由器</div>
 
+  <div class="top">
+    <div>
+      <h1>公网 IP 守卫</h1>
+      <div class="sub">定时比对路由器 WAN 地址与真实出口 IP，非公网时自动重启路由器</div>
+    </div>
+    <div class="pill" id="target-pill">重启目标：<b id="target">—</b></div>
+  </div>
+
+  <h2 class="sec">当前状态</h2>
   <div class="grid">
     <div class="card"><div class="k">判定结果</div><div id="v-verdict">—</div></div>
     <div class="card"><div class="k">WAN IPv4</div><div class="v" id="v-wan4">—</div></div>
-    <div class="card"><div class="k">真实出口 IP</div><div class="v" id="v-egress">—</div></div>
+    <div class="card"><div class="k">真实出口 IPv4</div><div class="v" id="v-egress">—</div></div>
     <div class="card"><div class="k">WAN IPv6</div><div class="v" id="v-wan6">—</div></div>
     <div class="card"><div class="k">真实出口 IPv6</div><div class="v" id="v-egress6">—</div></div>
     <div class="card"><div class="k">最近检测</div><div class="v" id="v-time">—</div></div>
   </div>
 
-  <h2>操作</h2>
+  <h2 class="sec">操作</h2>
   <div class="row">
     <button class="primary" id="btn-check">立即检测</button>
     <button id="btn-test">测试连接</button>
     <button class="danger" id="btn-restart">重启路由器</button>
     <button id="btn-reset" class="hidden">解除熔断</button>
-    <span class="hint" id="quota" style="margin:0 0 0 6px"></span>
-    <span class="hint" id="target" style="margin:0 0 0 6px"></span>
+    <span class="hint" id="quota" style="color:var(--dim2);font-size:11.8px"></span>
   </div>
 
-  <h2>最近记录</h2>
+  <h2 class="sec">最近记录</h2>
   <div class="scroll">
     <table>
       <thead><tr><th>时间</th><th>WAN</th><th>出口</th><th>判定</th><th>操作</th></tr></thead>
@@ -96,51 +187,75 @@ input:focus,select:focus{border-color:#2f4a66}
     </table>
   </div>
 
-  <h2>路由器接入</h2>
-  <div class="fields">
-    <div>
-      <label>接入方式</label>
-      <select id="c-type">
-        <option value="zte">中兴原厂固件（巡天 ZXHN）</option>
-        <option value="ubus">OpenWrt / QWRT</option>
-      </select>
-      <div class="hint" id="type-hint"></div>
+  <h2 class="sec">设置</h2>
+
+  <!-- 1. 路由器接入 -->
+  <div class="grp">
+    <div class="grp-h">
+      <h3>路由器接入</h3>
+      <p class="desc">填地址后自动识别固件类型并选好接入方式，识别成功即刻保存</p>
     </div>
-    <div>
-      <label>路由器地址</label>
-      <div class="row" style="flex-wrap:nowrap">
-        <input id="c-host" placeholder="192.168.5.1">
-        <button id="btn-probe" style="white-space:nowrap;padding:8px 12px">识别</button>
+
+    <div class="f">
+      <div class="field">
+        <label>路由器地址</label>
+        <div class="addr">
+          <input class="host" id="c-host" placeholder="192.168.5.1" autocomplete="off" spellcheck="false">
+          <input class="port" id="c-hport" type="number" min="1" max="65535" placeholder="80" title="HTTP 端口">
+          <button id="btn-probe">识别</button>
+        </div>
+        <div class="hint" id="probe-hint">支持带端口粘贴，如 192.168.5.5:8080</div>
       </div>
-      <div class="hint" id="probe-hint">填好地址后自动识别固件类型</div>
+
+      <div class="field">
+        <label>接入方式</label>
+        <select id="c-type">
+          <option value="zte">中兴原厂固件（巡天 ZXHN）</option>
+          <option value="ubus">OpenWrt / QWRT</option>
+        </select>
+        <div class="hint" id="type-hint"></div>
+        <div style="margin-top:7px"><span class="chip idle" id="probe-chip"><i class="dot"></i><span>尚未识别</span></span>
+          <button class="link hidden" id="btn-apply-type" style="margin-left:8px">改用识别结果</button>
+        </div>
+      </div>
     </div>
-    <div><label>HTTP 端口</label><input id="c-hport" type="number" min="1" max="65535" placeholder="80"></div>
-    <div><label>用户名</label><input id="c-user" placeholder="admin"></div>
-    <div><label>密码</label><input id="c-pass" type="password" placeholder="后台登录密码（明文）">
-      <div class="hint">程序自己算摘要，填明文即可</div>
-    </div>
-    <div><label>WAN 接口名</label><input id="c-iface" placeholder="wan1">
-      <div class="hint">中兴填 wan1，OpenWrt 填 wan（旁路由常是 wwan）</div>
+
+    <div class="f narrow" style="margin-top:14px">
+      <div class="field"><label>用户名</label>
+        <input id="c-user" placeholder="admin" autocomplete="off" spellcheck="false"></div>
+      <div class="field"><label>密码</label>
+        <input id="c-pass" type="password" placeholder="后台登录密码（明文）" autocomplete="new-password">
+        <div class="hint">程序自己算摘要，填明文即可</div></div>
+      <div class="field"><label>WAN 接口名</label>
+        <input id="c-iface" placeholder="wan1" autocomplete="off" spellcheck="false">
+        <div class="hint">中兴填 wan1，OpenWrt 填 wan（旁路由常是 wwan）</div></div>
     </div>
   </div>
 
-  <h2>检测</h2>
-  <div class="fields">
-    <div><label>检测周期（秒）</label><input id="c-interval" type="number" min="60" step="30" placeholder="300">
-      <div class="hint">最短 60 秒，默认 300 秒</div>
+  <!-- 2. 检测与自动重启 -->
+  <div class="grp">
+    <div class="grp-h">
+      <h3>检测与自动重启</h3>
+      <p class="desc">判定命中触发列表且通过闸门时，才会真的下发重启</p>
     </div>
-  </div>
 
-  <h2>自动重启</h2>
-  <div class="fields">
-    <div>
-      <label>开关</label>
-      <label class="chk" id="w-enabled"><input type="checkbox" id="r-enabled"><span>判定异常时自动重启路由器</span></label>
-      <div class="hint">每次重启会让全家断网 1~2 分钟，闸门别设太松</div>
+    <div class="f narrow">
+      <div class="field wmax"><label>检测周期（秒）</label>
+        <input id="c-interval" type="number" min="60" step="30" placeholder="300">
+        <div class="hint">最短 60 秒，默认 300 秒</div></div>
     </div>
-    <div style="grid-column:1/-1">
+
+    <div class="switch" id="w-enabled" style="margin-top:14px">
+      <div>
+        <div class="t">判定异常时自动重启路由器</div>
+        <div class="d">每次重启全家断网 1~2 分钟，闸门别设太松</div>
+      </div>
+      <label class="chk" style="margin:0"><input type="checkbox" id="r-enabled"><span>启用</span></label>
+    </div>
+
+    <div class="field" style="margin-top:14px">
       <label>触发判定（勾中的判定出现时才自动重启）</label>
-      <div class="row" id="r-triggers">
+      <div class="checks" id="r-triggers">
         <label class="chk"><input type="checkbox" value="cgnat"><span>运营商大内网</span></label>
         <label class="chk"><input type="checkbox" value="multi_nat"><span>多层 NAT</span></label>
         <label class="chk"><input type="checkbox" value="down"><span>拨号未上线</span></label>
@@ -148,32 +263,45 @@ input:focus,select:focus{border-color:#2f4a66}
       </div>
       <div class="hint">多层 NAT 是光猫在拨号、本机只是二级，重启也没有用，得改桥接</div>
     </div>
-    <div><label>最小间隔（秒）</label><input id="r-gap" type="number" min="600" step="300" placeholder="3600">
-      <div class="hint">两次自动重启之间的硬间隔，默认 1 小时</div>
-    </div>
-    <div><label>每日上限（次）</label><input id="r-max" type="number" min="1" max="24" placeholder="6"></div>
-    <div><label>连续失败熔断（次）</label><input id="r-fail" type="number" min="1" max="10" placeholder="3">
-      <div class="hint">重启后仍拿不到公网累计到这个次数就停手并告警，需人工解除</div>
+
+    <div class="f narrow" style="margin-top:14px">
+      <div class="field"><label>最小间隔（秒）</label>
+        <input id="r-gap" type="number" min="600" step="300" placeholder="3600">
+        <div class="hint">两次重启之间的硬间隔</div></div>
+      <div class="field"><label>每日上限（次）</label>
+        <input id="r-max" type="number" min="1" max="24" placeholder="6"></div>
+      <div class="field"><label>连续失败熔断（次）</label>
+        <input id="r-fail" type="number" min="1" max="10" placeholder="3">
+        <div class="hint">累计到该次数就停手并告警</div></div>
     </div>
   </div>
 
-  <h2>告警推送</h2>
-  <div class="fields">
-    <div><label>通用 Webhook</label><input id="n-webhook" placeholder="https://..."></div>
-    <div><label>企业微信机器人</label><input id="n-wecom" placeholder="https://qyapi.weixin.qq.com/..."></div>
-    <div style="grid-column:1/-1">
-      <label>推送事件</label>
-      <div class="row" id="n-on">
-        <label class="chk"><input type="checkbox" value="restart_ok"><span>重启后拿到公网</span></label>
-        <label class="chk"><input type="checkbox" value="restart_fail"><span>重启后仍未拿到公网</span></label>
-        <label class="chk"><input type="checkbox" value="circuit_break"><span>触发熔断</span></label>
+  <!-- 3. 告警推送 -->
+  <div class="grp">
+    <div class="grp-h">
+      <h3>告警推送</h3>
+      <p class="desc">飞书 / 钉钉 / 企业微信会按平台格式自动包装报文</p>
+    </div>
+    <div class="f">
+      <div class="field"><label>通用 Webhook</label>
+        <input id="n-webhook" placeholder="https://..." autocomplete="off" spellcheck="false"></div>
+      <div class="field"><label>企业微信机器人</label>
+        <input id="n-wecom" placeholder="https://qyapi.weixin.qq.com/..." autocomplete="off" spellcheck="false"></div>
+      <div class="field span-all"><label>推送事件</label>
+        <div class="checks" id="n-on">
+          <label class="chk"><input type="checkbox" value="restart_ok"><span>重启后拿到公网</span></label>
+          <label class="chk"><input type="checkbox" value="restart_fail"><span>重启后仍未拿到公网</span></label>
+          <label class="chk"><input type="checkbox" value="circuit_break"><span>触发熔断</span></label>
+        </div>
       </div>
     </div>
   </div>
 
-  <div class="row" style="margin-top:26px">
-    <button class="primary" id="btn-save">保存配置</button>
-    <span class="hint" style="margin:0">保存后下一轮检测自动生效，无需重启容器</span>
+  <div class="savebar">
+    <span class="state" id="save-state">配置与服务端一致</span>
+    <div class="row">
+      <button class="primary" id="btn-save">保存配置</button>
+    </div>
   </div>
 </div>
 
@@ -192,14 +320,14 @@ const HINTS = {
 
 function typeLabel(t){ return t === 'ubus' ? 'OpenWrt' : '中兴'; }
 
-let cfg = null, timer = null;
+let cfg = null, timer = null, dirty = false;
 
 function toast(msg, err){
   const t = $('toast');
   t.textContent = msg;
   t.className = 'show' + (err ? ' err' : '');
   clearTimeout(t._t);
-  t._t = setTimeout(()=> t.className = '', 3200);
+  t._t = setTimeout(()=> t.className = '', 3600);
 }
 
 async function api(path, opt){
@@ -225,10 +353,13 @@ function fmtTime(ts){
   return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
+/* ---------------- 状态渲染 ---------------- */
 function renderStatus(s){
   $('quota').textContent = `今日已重启 ${s.day_count || 0}/${s.max_per_day || 0} 次`;
   $('btn-reset').classList.toggle('hidden', !s.broken);
-  if (s.target) $('target').textContent = `重启目标：${typeLabel(s.target.type)} ${s.target.host}:${s.target.port}`;
+  $('target').textContent = s.target
+    ? `${typeLabel(s.target.type)} ${s.target.host}:${s.target.port}${s.target.iface ? ' · ' + s.target.iface : ''}`
+    : '—';
 
   const last = s.last;
   if (!last){
@@ -238,7 +369,7 @@ function renderStatus(s){
   const [text, cls] = VT[last.verdict] || [last.verdict, 'b-idle'];
   // 检测失败时把原因直接摆出来，不然只能去历史表里找
   const why = last.verdict === 'error' && last.error
-    ? `<div class="hint warn" style="margin-top:4px">${esc(last.error)}</div>` : '';
+    ? `<div class="hint warn" style="margin-top:5px;color:var(--warn)">${esc(last.error)}</div>` : '';
   $('v-verdict').innerHTML = `<span class="badge ${cls}">${text}</span>${why}`;
   $('v-wan4').textContent = last.wan4 || '—';
   $('v-egress').textContent = last.egress4 || '—';
@@ -262,6 +393,7 @@ async function refresh(){
   try { renderStatus(await api('/api/status')); } catch(e){ /* 静默 */ }
 }
 
+/* ---------------- 表单映射 ---------------- */
 // 只保留代码里真正生效的配置项；历史条数、重启后等待时长等在服务端是常量，不再做成开关。
 const P = {
   'c-type':'adapter.type', 'c-host':'adapter.host', 'c-user':'adapter.username',
@@ -295,21 +427,25 @@ function readBoxes(id){
   return boxes(id).filter(i => i.checked).map(i => i.value);
 }
 
+function setEnabledUI(){
+  $('w-enabled').classList.toggle('on', $('r-enabled').checked);
+}
+
 function fillForm(c){
   Object.entries(P).forEach(([id, path]) => {
     const el = $(id); if (!el) { console.warn('[公网IP守卫] 找不到字段', id); return; }
     const v = get(c, path);
     el.value = v == null ? '' : v;
   });
-  const enabled = $('r-enabled');
-  enabled.checked = !!get(c, 'restart.enabled');
-  $('w-enabled').classList.toggle('on', enabled.checked);
+  $('r-enabled').checked = !!get(c, 'restart.enabled');
+  setEnabledUI();
   fillBoxes('r-triggers', get(c, 'restart.triggers'));
   fillBoxes('n-on', get(c, 'notify.on'));
   $('type-hint').textContent = HINTS[get(c, 'adapter.type')] || '';
 }
 
 function readForm(){
+  if (!cfg) cfg = {};
   const out = JSON.parse(JSON.stringify(cfg));
   Object.entries(P).forEach(([id, path]) => {
     const el = $(id); if (!el) { console.warn('[公网IP守卫] 找不到字段', id); return; }
@@ -323,16 +459,174 @@ function readForm(){
   return out;
 }
 
-async function boot(){
-  try {
-    cfg = await api('/api/config');
-    fillForm(cfg);
-  } catch(e){ toast('加载配置失败：' + e.message, true); }
-  await refresh();
-  if (timer) clearInterval(timer);
-  timer = setInterval(refresh, 15000);
+function setDirty(v){
+  dirty = v;
+  const el = $('save-state');
+  el.textContent = v ? '有未保存的修改' : '配置与服务端一致';
+  el.className = 'state' + (v ? ' dirty' : '');
 }
 
+// 表单里任何改动都标记为未保存（含勾选组）
+document.addEventListener('input', e => {
+  if (e.target.closest('.grp')) setDirty(true);
+});
+document.addEventListener('change', e => {
+  if (e.target.closest('.grp')) setDirty(true);
+  const box = e.target.closest('.chk input');
+  if (box) box.closest('.chk').classList.toggle('on', box.checked);
+  if (e.target.id === 'r-enabled') setEnabledUI();
+});
+
+async function saveForm(){
+  const r = await api('/api/config', {method:'POST', body: JSON.stringify(readForm())});
+  cfg = r.config;
+  fillForm(cfg);
+  setDirty(false);
+  return cfg;
+}
+
+/* ---------------- 固件自动识别 ---------------- */
+let probeSeq = 0, probedHost = '', probedPort = '', manualType = false, detected = null;
+
+function setChip(cls, text, spinning){
+  const chip = $('probe-chip');
+  chip.className = 'chip ' + cls;
+  chip.innerHTML = (spinning ? '<i class="spin"></i>' : '<i class="dot"></i>')
+    + `<span>${esc(text)}</span>`;
+}
+
+function setProbeHint(text, cls, full){
+  const el = $('probe-hint');
+  el.textContent = text;
+  el.className = 'hint' + (cls ? ' ' + cls : '');
+  el.title = full || '';
+}
+
+// 识别失败的原文经常很长（两个固件都没响应时会带两条原因），
+// 摘要显示到提示行里，全文挂 title，避免把这一栏撑成三行
+function shorten(s, n){
+  s = String(s || '').replace(/\s+/g, ' ').trim();
+  return s.length > n ? s.slice(0, n) + '…' : s;
+}
+
+function looksComplete(v){
+  if (!v) return false;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(v)) return v.split('.').every(n => Number(n) <= 255);
+  return /^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}$/.test(v);   // 域名写法
+}
+
+// 地址里粘了 :端口 时拆到端口框，避免「地址带端口、端口框还是 80」导致探测打错口
+function splitHostPort(){
+  const el = $('c-host');
+  const raw = el.value.trim();
+  const m = raw.match(/^([^:\/\s]+):(\d{1,5})(?:\/.*)?$/);
+  if (!m) return;
+  el.value = m[1];
+  $('c-hport').value = m[2];
+  setDirty(true);
+}
+
+function applyProbe(r, silent){
+  detected = r;
+  const same = $('c-type').value === r.type;
+  $('btn-apply-type').classList.add('hidden');
+
+  if (!same && manualType){
+    // 用户手动选过类型：不硬改，只提示，让他自己点
+    setChip('warn', `识别为${typeLabel(r.type)}，与当前选择不一致`);
+    $('btn-apply-type').classList.remove('hidden');
+  } else {
+    $('c-type').value = r.type;
+    $('c-type').onchange();
+  }
+
+  // 账号只补空值；WAN 名除了补空，还会把「上一类固件的默认值」纠正过来
+  const fillIfEmpty = (id, val) => {
+    const el = $(id);
+    if (val && !el.value.trim()) { el.value = val; return true; }
+    return false;
+  };
+  const ifaceEl = $('c-iface');
+  const wasDefaultOfOthers = ['wan', 'wan1', ''].includes(ifaceEl.value.trim().toLowerCase());
+  let ifaceChanged = fillIfEmpty('c-iface', r.suggest.iface);
+  if (r.suggest.iface && wasDefaultOfOthers && ifaceEl.value.trim() !== r.suggest.iface){
+    ifaceEl.value = r.suggest.iface;
+    ifaceChanged = true;
+  }
+  fillIfEmpty('c-user', r.suggest.username);
+
+  const conf = r.confidence >= 90 ? '高' : (r.confidence >= 70 ? '中' : '低');
+  setChip(r.confidence >= 90 ? 'ok' : 'warn',
+    `${typeLabel(r.type)} · 置信度${conf}${r.title ? ' · 标题「' + r.title + '」' : ''}`);
+  const extra = [];
+  if (r.http_port && Number($('c-hport').value) !== r.http_port) extra.push(`端口按 ${r.http_port} 识别`);
+  if (ifaceChanged) extra.push(`WAN 名已填 ${r.suggest.iface}`);
+  if (r.suggest.username) extra.push(`常用账号 ${r.suggest.username}`);
+  setProbeHint(`已识别为「${r.label}」${extra.length ? '（' + extra.join('，') + '）' : ''}`, 'ok');
+
+  // 识别成功就顺手落盘：后端重启读的是已保存配置，
+  // 以前「选 OpenWrt 却重启了主路由」就是这一步缺失造成的。
+  // 自动探测时只在「类型和已保存的不一样」时写，避免每次刷新页面都动配置文件。
+  const savedType = get(cfg || {}, 'adapter.type');
+  if (!silent || savedType !== r.type) autoSave();
+}
+
+async function autoSave(){
+  try {
+    await saveForm();
+    $('target').textContent = `${typeLabel(get(cfg,'adapter.type'))} ${get(cfg,'adapter.host') || '—'}:${get(cfg,'adapter.http_port') || 80}`;
+    toast('已识别并保存接入配置');
+  } catch(e){
+    toast('自动保存失败：' + e.message, true);
+  }
+}
+
+async function probe(auto){
+  const host = $('c-host').value.trim();
+  if (!host) { if (!auto) setProbeHint('先填路由器地址', 'warn'); return; }
+  const port = Number($('c-hport').value) || 80;
+  const seq = ++probeSeq;
+  $('btn-probe').disabled = true;
+  setChip('idle', '识别中…', true);
+  setProbeHint('正在探测 ' + host + ':' + port + ' …');
+  try {
+    const r = await api('/api/probe', {method:'POST', body: JSON.stringify({host, http_port: port})});
+    if (seq !== probeSeq) return;
+    if (!r.ok){
+      setChip('warn', '未识别');
+      setProbeHint('识别失败：' + shorten(r.error, 110), 'warn', r.error);
+      return;
+    }
+    probedHost = host; probedPort = String(port);
+    applyProbe(r, auto);
+  } catch(err){
+    if (seq === probeSeq){
+      setChip('warn', '未识别');
+      setProbeHint('识别失败：' + shorten(err.message, 110), 'warn', err.message);
+    }
+  } finally {
+    if (seq === probeSeq) $('btn-probe').disabled = false;
+  }
+}
+
+let probeTimer = null;
+function scheduleProbe(){
+  const host = $('c-host').value.trim();
+  clearTimeout(probeTimer);
+  if (!looksComplete(host)) return;
+  // 地址或端口换了一个设备，手动指定作废，重新自动识别
+  if (host !== probedHost || String(Number($('c-hport').value) || 80) !== probedPort){
+    manualType = false;
+    probedHost = '';
+  } else {
+    return;
+  }
+  probeTimer = setTimeout(() => {
+    if ($('c-host').value.trim() === host) probe(true);
+  }, 700);
+}
+
+/* ---------------- 事件绑定 ---------------- */
 $('btn-check').onclick = async e => {
   e.target.disabled = true;
   try { await api('/api/check', {method:'POST'}); toast('检测完成'); await refresh(); }
@@ -380,9 +674,9 @@ $('btn-restart').onclick = async e => {
   const btn = e.target;
   // 目标按「页面上正在填的东西」算，确认框里写清楚，防止改了下拉却没保存、把主路由重启了
   const form = readForm();
-  const host = form.adapter.host || '（未填）';
-  const port = form.adapter.http_port || 80;
-  const who = `${typeLabel(form.adapter.type)} ${host}:${port}`;
+  const host = get(form, 'adapter.host') || '（未填）';
+  const port = get(form, 'adapter.http_port') || 80;
+  const who = `${typeLabel(get(form,'adapter.type'))} ${host}:${port}`;
   if (!confirm(`将重启：${who}\n\n会先把当前接入配置保存生效。\n设备完全重启，LAN 和 Wi-Fi 一起断，约 1~2 分钟恢复。`)) return;
   btn.disabled = true;
   $('btn-check').disabled = true;
@@ -412,13 +706,6 @@ $('btn-reset').onclick = async () => {
   catch(e){ toast(e.message, true); }
 };
 
-async function saveForm(){
-  const r = await api('/api/config', {method:'POST', body: JSON.stringify(readForm())});
-  cfg = r.config;
-  fillForm(cfg);
-  return cfg;
-}
-
 $('btn-save').onclick = async e => {
   e.target.disabled = true;
   try { await saveForm(); toast('配置已保存'); }
@@ -426,101 +713,54 @@ $('btn-save').onclick = async e => {
   finally { e.target.disabled = false; }
 };
 
+$('btn-probe').onclick = () => { splitHostPort(); probe(false); };
+
 $('c-type').onchange = () => {
-  $('type-hint').textContent = HINTS[$('c-type').value] || '';
+  const t = $('c-type').value;
+  $('type-hint').textContent = HINTS[t] || '';
+  if (detected && detected.type === t){
+    manualType = false;
+    $('btn-apply-type').classList.add('hidden');
+  } else {
+    manualType = true;
+    if (detected) $('btn-apply-type').classList.remove('hidden');
+    setChip('idle', `手动指定：${typeLabel(t)}`);
+  }
 };
 
-// 勾选框选中时给外壳加高亮
-document.addEventListener('change', e => {
-  const box = e.target.closest('.chk input');
-  if (box) box.closest('.chk').classList.toggle('on', box.checked);
-});
-
-// ---- 固件自动识别 ---------------------------------------------------------
-let probeSeq = 0, probedHost = '';
-
-function setProbeHint(text, cls){
-  const el = $('probe-hint');
-  el.textContent = text;
-  el.className = 'hint' + (cls ? ' ' + cls : '');
-}
-
-function applyProbe(r){
-  $('c-type').value = r.type;
+$('btn-apply-type').onclick = () => {
+  if (!detected) return;
+  manualType = false;
+  $('c-type').value = detected.type;
   $('c-type').onchange();
+  applyProbe(detected, false);
+};
 
-  // 账号只补空值；WAN 名除了补空，还会把"上一类固件的默认值"纠正过来
-  const fillIfEmpty = (id, val) => {
-    const el = $(id);
-    if (val && !el.value.trim()) { el.value = val; return true; }
-    return false;
-  };
-  const ifaceEl = $('c-iface');
-  const wasDefaultOfOthers = ['wan', 'wan1', ''].includes(ifaceEl.value.trim().toLowerCase());
-  let ifaceChanged = fillIfEmpty('c-iface', r.suggest.iface);
-  if (r.suggest.iface && wasDefaultOfOthers && ifaceEl.value.trim() !== r.suggest.iface){
-    ifaceEl.value = r.suggest.iface;
-    ifaceChanged = true;
-  }
-  fillIfEmpty('c-user', r.suggest.username);
-
-  const conf = r.confidence >= 90 ? '高' : (r.confidence >= 70 ? '中' : '低');
-  const extra = [];
-  if (ifaceChanged) extra.push(`WAN 名已填 ${r.suggest.iface}`);
-  if (r.suggest.username && $('c-user').value.trim() !== r.suggest.username)
-    extra.push(`该固件常用账号 ${r.suggest.username}`);
-  const text = `已识别为「${r.label}」· 置信度${conf}`
-    + (r.title ? ` · 标题「${r.title}」` : '')
-    + ' — 确认后点「保存配置」生效'
-    + (extra.length ? `（${extra.join('，')}）` : '');
-  setProbeHint(text, r.confidence >= 90 ? 'ok' : 'warn');
-}
-
-async function probe(auto){
-  const host = $('c-host').value.trim();
-  if (!host) { if (!auto) setProbeHint('先填路由器地址', 'warn'); return; }
-  const seq = ++probeSeq;
-  $('btn-probe').disabled = true;
-  setProbeHint('正在探测 ' + host + ' …');
-  try {
-    const r = await api('/api/probe', {method:'POST', body: JSON.stringify({
-      host,
-      http_port: Number($('c-hport').value) || 80,
-    })});
-    if (seq !== probeSeq) return;
-    if (!r.ok) { setProbeHint('识别失败：' + r.error, 'warn'); return; }
-    probedHost = host;
-    applyProbe(r);
-  } catch(err){
-    if (seq === probeSeq) setProbeHint('识别失败：' + err.message, 'warn');
-  } finally {
-    if (seq === probeSeq) $('btn-probe').disabled = false;
-  }
-}
-
-$('btn-probe').onclick = () => probe(false);
-
-// 地址看着填完了才自动探，避免敲一半就报「识别失败」
-function looksComplete(v){
-  if (!v) return false;
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(v)) return v.split('.').every(n => Number(n) <= 255);
-  return /^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}$/.test(v);   // 域名写法
-}
-
-let probeTimer = null;
-function scheduleProbe(){
-  const host = $('c-host').value.trim();
-  clearTimeout(probeTimer);
-  if (!looksComplete(host) || host === probedHost) return;
-  probeTimer = setTimeout(() => {
-    if ($('c-host').value.trim() === host) probe(true);
-  }, 800);
-}
-
-$('c-host').addEventListener('input', scheduleProbe);
+// 地址输入：边打边看是否填完，粘完带端口的地址也能自动拆
+$('c-host').addEventListener('input', () => {
+  const v = $('c-host').value.trim();
+  if (v.includes(':')) splitHostPort();
+  scheduleProbe();
+});
 $('c-host').addEventListener('blur', scheduleProbe);
-$('c-host').addEventListener('change', scheduleProbe);
-$('c-host').addEventListener('keydown', e => { if (e.key === 'Enter') probe(true); });
+$('c-host').addEventListener('keydown', e => {
+  if (e.key === 'Enter'){ splitHostPort(); probe(false); }
+});
+$('c-hport').addEventListener('change', scheduleProbe);
+
+async function boot(){
+  try {
+    cfg = await api('/api/config');
+    fillForm(cfg);
+    // 已经保存过的地址：进页面就静默识别一次，让类型/提示与真实设备一致
+    if (looksComplete($('c-host').value.trim())) probe(true);
+    else setChip('idle', '尚未识别');
+  } catch(e){ toast('加载配置失败：' + e.message, true); }
+  await refresh();
+  setDirty(false);
+  if (timer) clearInterval(timer);
+  timer = setInterval(refresh, 15000);
+}
 
 boot();
 </script>
