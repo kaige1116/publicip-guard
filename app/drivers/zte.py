@@ -146,17 +146,60 @@ def _first_global_ipv6(*values: str) -> str | None:
     return None
 
 
-def _zte_any_ipv4(text: str) -> str | None:
-    """兜底：整篇里找第一个 IPAddress（标签式或 ParaName 式都认）。"""
-    m = re.search(r"<IPAddress\b[^>]*>\s*(\d{1,3}(?:\.\d{1,3}){3})\s*</IPAddress>", text, re.S)
-    if m:
-        return m.group(1)
-    m = re.search(
-        r"<ParaName>\s*IPAddress\s*</ParaName>\s*<ParaValue>\s*(\d{1,3}(?:\.\d{1,3}){3})\s*</ParaValue>",
-        text,
-        re.S,
-    )
-    return m.group(1) if m else None
+def _ipv4_class(ip: str) -> int:
+    """给兜底候选排队：0=公网，1=运营商大内网（100.64/10），2=其它内网/保留。"""
+    addr = ipaddress.ip_address(ip)
+    if addr in ipaddress.ip_network("100.64.0.0/10"):
+        return 1
+    if addr.is_private or addr.is_reserved:
+        return 2
+    return 0
+
+
+def _zte_any_ipv4(text: str, exclude: tuple[str, ...] = ()) -> str | None:
+    """兜底：整篇里找 IPAddress（标签式或 ParaName 式都认），但要挑对那一个。
+
+    2026-12-13 加固：原来直接返回「整篇第一个 IPAddress」。真机模版里
+    LAN_IPADDR / DefaultGateway（192.168.5.1）经常排在 WAN 块之前，
+    于是一次结构性解析失败就被伪装成「up=True、WAN=192.168.5.1」——
+    真正的故障（没拨上号）被这层兜底掩盖掉，页面反而显示正常。
+    现在：候选全部收集 → 排掉本机后台地址及其所在网段 → 按
+    「公网 > 100.64/10 > 其它内网」挑第一个；一个都不合格就返回 None，
+    让上层走「拨号未上线 / 无 WAN 块」的真实判定。
+    """
+    text = text or ""
+    flat = _strip_ns(text)
+    cands: list[str] = []
+
+    def _add(raw: str) -> None:
+        ip = _usable_ipv4(re.sub(r"<[^>]*>", "", raw or ""))
+        if ip and ip not in cands:
+            cands.append(ip)
+
+    for m in re.finditer(r"<IPAddress\b[^>]*>(.*?)</IPAddress>", flat, re.S):
+        _add(m.group(1))
+    for m in re.finditer(
+        r"<ParaName>\s*IPAddress\s*</ParaName>\s*<ParaValue\b[^>]*>(.*?)</ParaValue>", flat, re.S
+    ):
+        _add(m.group(1))
+
+    hosts = {str(x).strip() for x in exclude if x}
+    # 后台地址所在的 /24 整段都排除：同网段不可能出现在 WAN 上
+    nets = [ipaddress.ip_network(f"{h}/24", strict=False) for h in hosts if _usable_ipv4(h)]
+    kept: list[str] = []
+    for ip in cands:
+        if ip in hosts:
+            continue
+        addr = ipaddress.ip_address(ip)
+        if any(addr in net for net in nets):
+            continue
+        kept.append(ip)
+
+    for want in (0, 1, 2):
+        for ip in kept:
+            if _ipv4_class(ip) == want:
+                return ip
+    return None
 
 
 class ZteAdapter:
@@ -211,6 +254,16 @@ class ZteAdapter:
         port = int(self.c.get("http_port") or 80)
         host = self.c["host"]
         return f"http://{host}" if port == 80 else f"http://{host}:{port}"
+
+    def _self_hosts(self) -> tuple[str, ...]:
+        """不该被当成 WAN 地址的「自己的」地址：后台登录用的那个 host。
+
+        WAN 兜底解析时用它做排除（连同它的 /24），避免把 192.168.5.1
+        这种网关/LAN 地址读成「公网已拨号」。
+        """
+        host = str(self.c.get("host") or "").strip()
+        out = [host] if host else []
+        return tuple(out)
 
     def _client(self) -> httpx.AsyncClient:
         # trust_env=False：不读 HTTP_PROXY / ALL_PROXY 等环境变量。
@@ -359,11 +412,26 @@ class ZteAdapter:
         真机回包：
             <LUA_SESSION_TOKEN><Instance><ParaName>sessionTmpToken</ParaName>
             <ParaValue>842588959346199995512332</ParaValue></Instance></LUA_SESSION_TOKEN>
+
+        2026-12-13 加固：原来这条是写死的整段正则（固定嵌套、固定顺序、标签不许带属性），
+        是全驱动最脆的一处，而且失败得很难看——取不到令牌就退回登录令牌 _tmp，
+        固件回 IF_ERRORID=-1452「页面过期，请刷新后重试」，看起来像 CSRF 问题。
+        现在先走 _zte_block + _zte_params（和 WAN 解析同一套容错：允许属性、
+        允许命名空间、允许 <Value> 包一层、允许 Name/Value 顺序颠倒），
+        都取不到才退回宽松正则兜底。
         """
+        text = text or ""
+        block = _zte_block(text, "LUA_SESSION_TOKEN")
+        # 外层块找不到就直接整篇配对：sessionTmpToken 写在哪个壳里都能取到
+        scope = block if block else text
+        val = _zte_params(scope).get("sessionTmpToken") or _zte_val(scope, "sessionTmpToken")
+        if val:
+            return val
         m = re.search(
-            r"<LUA_SESSION_TOKEN>\s*<Instance>\s*<ParaName>\s*sessionTmpToken\s*</ParaName>\s*"
-            r"<ParaValue>\s*([^<\s]+)\s*</ParaValue>",
-            text or "",
+            r"<LUA_SESSION_TOKEN\b[^>]*>.*?<ParaName\b[^>]*>\s*sessionTmpToken\s*</ParaName>\s*"
+            r"<ParaValue\b[^>]*>\s*(?:<Value\b[^>]*>\s*)?([^<\s]+)",
+            text,
+            re.S,
         )
         return m.group(1) if m else ""
 
@@ -616,7 +684,7 @@ class ZteAdapter:
                 break
         if not block:
             # 兜底：整篇里直接找 IPAddress，避免标签带属性/结构变化时把「空」当成没拨号
-            fallback_ip = _usable_ipv4(_zte_any_ipv4(text))
+            fallback_ip = _usable_ipv4(_zte_any_ipv4(text, self._self_hosts()))
             if fallback_ip:
                 return {
                     "up": True,
@@ -642,7 +710,9 @@ class ZteAdapter:
             )
 
         params = _zte_params(block)
-        wan4 = _usable_ipv4(_zte_get(block, params, "IPAddress") or _zte_any_ipv4(text))
+        wan4 = _usable_ipv4(
+            _zte_get(block, params, "IPAddress") or _zte_any_ipv4(text, self._self_hosts())
+        )
         conn = _zte_get(block, params, "ConnStatus")
         log.info("重启目标 %s:%s 登录成功，WAN 块 %s，IP=%s，ConnStatus=%s",
                  self.c.get("host"), self.c.get("http_port") or 80, inst, wan4 or "空", conn or "空")
@@ -745,7 +815,7 @@ class ZteAdapter:
         text = r.text
         if not self._looks_like_xml(text):
             return None
-        ip = _zte_any_ipv4(text) or ""
+        ip = _zte_any_ipv4(text, self._self_hosts()) or ""
         # 0.0.0.0（PPP 刚断）/ 169.254（没拿到地址）不能当成「换到新 IP 了」，
         # 否则重拨在第 3 秒就宣布成功，而链路其实还断着
         if ip:
