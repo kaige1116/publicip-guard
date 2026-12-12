@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import ipaddress
 import logging
 import re
@@ -32,10 +33,22 @@ def _zte_block(text: str, tag: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _strip_ns(text: str) -> str:
+    """去掉命名空间前缀（`<soap:ParaName>` -> `<ParaName>`）。
+
+    固件升级把 XML 换成 WebService 风格后，标签会带 `x:` 前缀，
+    原来那套写死标签名的正则整段匹配不到，WAN 读成空 → 误判「拨号未上线」→ 白重启。
+    """
+    return re.sub(r"<(/?)([A-Za-z_][\w.-]*):", r"<\1", text)
+
+
 def _zte_val(block: str, field: str) -> str:
-    """取 <field>值</field>，允许标签带属性、值两侧有空白。"""
-    m = re.search(rf"<{field}\b[^>]*>\s*([^<]*?)\s*</{field}>", block, re.S)
-    return m.group(1).strip() if m else ""
+    """取 <field>值</field>：允许名字空间前缀、标签属性、值里再套子标签。"""
+    m = re.search(rf"<{field}\b[^>]*>(.*?)</{field}>", _strip_ns(block), re.S)
+    if not m:
+        return ""
+    # 子标签包裹（<IPAddress><Value>x</Value></IPAddress>）把标签剥掉再取值
+    return html.unescape(re.sub(r"<[^>]*>", "", m.group(1))).strip()
 
 
 def _zte_params(block: str) -> dict:
@@ -43,16 +56,32 @@ def _zte_params(block: str) -> dict:
 
     这是巡天 E2631（SoftwareVer V1.0.0.8B8.8000）WAN 数据的真实形态：
     IPAddress、ConnStatus、Gua1 这些都是 ParaName 的值，不是标签名。
-    早先按 <IPAddress>...</IPAddress> 去取值，必然全部读成空，
-    界面就显示成「WAN IPv4 —、判定拨号未上线」，实测 2026-12-12 用真机 XML 确认。
+
+    2026-12-13 加固：原来只认「名字在前、值在后、值里没有子标签、无前缀」这一种写法，
+    实测这三种变体全部解析成 {}（随后 WAN 读空、被判成 down）：
+      a) `<ParaValue><Value>x</Value></ParaValue>`  ← 固件常用的嵌套写法
+      b) `<ParaValue>x</ParaValue><ParaName>IPAddress</ParaName>`  ← 顺序颠倒
+      c) `<x:ParaName>x</x:ParaName><x:ParaValue>y</x:ParaValue>`  ← 命名空间前缀
+    现在改成：先剥前缀，再按「标签出现顺序」流式配对，两种顺序都认，值里有子标签也能取到。
     """
     out: dict[str, str] = {}
-    for m in re.finditer(
-        r"<ParaName>\s*([^<]*?)\s*</ParaName>\s*<ParaValue>\s*([^<]*?)\s*</ParaValue>",
-        block,
-        re.S,
-    ):
-        out[m.group(1)] = m.group(2)
+    pending_name: str | None = None
+    pending_value: str | None = None
+    for m in re.finditer(r"<(ParaName|ParaValue)\b[^>]*>(.*?)</\1>", _strip_ns(block), re.S):
+        tag, body = m.group(1), m.group(2)
+        val = html.unescape(re.sub(r"<[^>]*>", "", body)).strip()
+        if tag == "ParaName":
+            if pending_name and pending_value is not None:
+                out.setdefault(pending_name, pending_value)
+                pending_value = None
+            pending_name = val
+        elif pending_name:
+            out.setdefault(pending_name, val)
+            pending_name = None
+        else:
+            pending_value = val
+    if pending_name and pending_value is not None:
+        out.setdefault(pending_name, pending_value)
     return out
 
 
@@ -139,7 +168,7 @@ class ZteAdapter:
 
     def __init__(self, cfg: dict):
         self.c = cfg
-        # 登录响应里的 sess_token（失败时也会非空，不能拿来判成功）
+        # 登录响应里的 sess_token（失败时也可能非空，不能拿来判成功）
         self._sess = ""
         # 令牌接口返回的 _sessionToken，只够登录那一步用
         self._tmp = ""
