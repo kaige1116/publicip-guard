@@ -406,7 +406,7 @@ const P = {
 const NUMS = ['c-hport','c-interval','r-gap','r-max','r-fail'];
 
 function get(obj, path){
-  return path.split('.').reduce((o,k)=> (o==null?o:k), obj);
+  return path.split('.').reduce((o,k)=> (o==null?o:o[k]), obj);
 }
 function set(obj, path, val){
   const ks = path.split('.');
