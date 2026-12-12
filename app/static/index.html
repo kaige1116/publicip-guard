@@ -211,6 +211,12 @@ async function api(path, opt){
   return r.json();
 }
 
+function esc(v){
+  // 固件回包里的错误文案会带引号 / 尖括号，直接拼进 innerHTML 会把表格结构弄坏
+  return String(v == null ? '' : v).replace(/[&<>"']/g,
+    c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
 function fmtTime(ts){
   if (!ts) return '—';
   const d = new Date(ts*1000);
@@ -231,7 +237,7 @@ function renderStatus(s){
   const [text, cls] = VT[last.verdict] || [last.verdict, 'b-idle'];
   // 检测失败时把原因直接摆出来，不然只能去历史表里找
   const why = last.verdict === 'error' && last.error
-    ? `<div class="hint warn" style="margin-top:4px">${last.error}</div>` : '';
+    ? `<div class="hint warn" style="margin-top:4px">${esc(last.error)}</div>` : '';
   $('v-verdict').innerHTML = `<span class="badge ${cls}">${text}</span>${why}`;
   $('v-wan4').textContent = last.wan4 || '—';
   $('v-egress').textContent = last.egress4 || '—';
@@ -244,7 +250,7 @@ function renderStatus(s){
     const act = h.restarted ? '已重启' : (err ? (err.length > 40 ? err.slice(0,40) + '…' : err) : '—');
     return `<tr><td>${fmtTime(h.ts)}</td><td class="ip">${h.wan4||'—'}</td>`
       + `<td class="ip">${h.egress4||'—'}</td>`
-      + `<td><span class="badge ${c}">${t}</span></td><td title="${err}">${act}</td></tr>`;
+      + `<td><span class="badge ${c}">${t}</span></td><td title="${esc(err)}">${esc(act)}</td></tr>`;
   }).join('');
   $('hist').innerHTML = rows || '<tr><td colspan="5" style="color:#5d6b7b">暂无记录</td></tr>';
 }
