@@ -116,8 +116,9 @@ DEFAULT_CFG: dict[str, Any] = {
         "http://members.3322.org/dyndns/getip",
         "https://myip.ipip.net",
     ],
-    "probe_v6_urls": ["https://api6.ipify.org"],
-    "check_ipv6": True,
+    # 注意：这里没有「出口 IPv6」。IPv6 出口探测（api6.ipify.org）每轮都要多等一次
+    # 外部请求，机器没 IPv6 时要耗满 8 秒超时，而它的结果从来没参与过判定，
+    # 纯展示用。已经整项去掉，WAN 侧 IPv6 仍照常读取并显示。
     "adapter": {
         "type": "zte",
         "host": "192.168.5.1",
@@ -266,7 +267,10 @@ def _migrate(raw: dict) -> dict:
             log.warning("配置里的推送事件 %s 不认识，已忽略（可选值：%s）",
                         unknown, sorted(NOTIFY_EVENTS))
         notify["on"] = [e for e in dict.fromkeys(events) if e in NOTIFY_EVENTS]
-    for dead in ("retention", "use_quiet_hours", "quiet_start", "quiet_end", "wait_after_up_sec"):
+    # check_ipv6 / probe_v6_urls：IPv6 出口探测整项已删（结果从未参与判定），
+    # 老配置里残留的这两个键顺手清掉，免得看配置文件时以为还在生效。
+    for dead in ("retention", "use_quiet_hours", "quiet_start", "quiet_end", "wait_after_up_sec",
+                 "check_ipv6", "probe_v6_urls"):
         raw.pop(dead, None)
         if isinstance(raw.get("restart"), dict):
             raw["restart"].pop(dead, None)
@@ -577,9 +581,6 @@ async def _check_once(cfg: dict) -> dict:
 
     probe_urls = [u for u in (cfg.get("probe_urls") or []) if isinstance(u, str) and u]
     egress4 = await fetch_egress(probe_urls, 4) if probe_urls else None
-    egress6 = None
-    if cfg.get("check_ipv6"):
-        egress6 = await fetch_egress(cfg.get("probe_v6_urls") or [], 6)
 
     verdict = classify(status.get("wan4"), status.get("wan6"), egress4, bool(probe_urls))
     if verdict == "egress_unknown":
@@ -589,7 +590,6 @@ async def _check_once(cfg: dict) -> dict:
         wan4=status.get("wan4"),
         wan6=status.get("wan6"),
         egress4=egress4,
-        egress6=egress6,
         up=status.get("up"),
     )
     return record
@@ -977,14 +977,10 @@ async def api_test(_: str = Depends(auth)):
         return {"ok": False, "error": f"驱动异常（{exc.__class__.__name__}）：{exc}"}
     probe_urls = [u for u in (cfg.get("probe_urls") or []) if isinstance(u, str) and u]
     egress = await fetch_egress(probe_urls, 4) if probe_urls else None
-    egress6 = None
-    if cfg.get("check_ipv6"):
-        egress6 = await fetch_egress(cfg.get("probe_v6_urls") or [], 6)
     return {
         "ok": True,
         "status": {k: status[k] for k in ("up", "wan4", "wan6")},
         "egress4": egress,
-        "egress6": egress6,
         "verdict": classify(status.get("wan4"), status.get("wan6"), egress, bool(probe_urls)),
     }
 
